@@ -14,7 +14,7 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Topic :: Scientific/Engineering :: Bio-Informatics",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: BSD License",
+    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -23,7 +23,7 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
     "Operating System :: OS Independent",
 ]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dynamic = ["version", "description"]
 dependencies = ['rdkit >= 2024.9', 'pandas', 'numpy', 'pyyaml']
 
@@ -46,9 +46,9 @@ docs = [
 ]
 
 [project.urls]
-Documentation = "https://posebusters.readthedocs.io/en/latest/"
-Source = "https://github.com/maabuu/posebusters/"
-Tracker = "https://github.com/maabuu/posebusters/issues/"
+Source = "https://github.com/Bioprojet-Biotech/posebusters/"
+Tracker = "https://github.com/Bioprojet-Biotech/posebusters/issues/"
+Upstream = "https://github.com/maabuu/posebusters/"
 
 [project.scripts]
 bust = "posebusters.cli:main"
@@ -60,6 +60,7 @@ name = "posebusters"
 line-length = 120
 show-fixes = true
 lint.select = ["F", "W", "E", "I", "UP", "PL", "T201"]
+lint.ignore = ["UP038"] # deprecated rule; tuple isinstance checks are faster than X | Y
 
 [tool.ruff.format]
 docstring-code-format = true

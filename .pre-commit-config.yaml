@@ -1,7 +1,3 @@
-ci:
-  autoupdate_commit_msg: "chore: update pre-commit hooks"
-  autofix_commit_msg: "style: pre-commit fixes"
-
 exclude: ^tests/conftest/|^.vscode/|^posebusters/datasets/pdb
 
 repos:
@@ -24,11 +20,9 @@ repos:
       - id: detect-private-key
       - id: end-of-file-fixer
       - id: mixed-line-ending
-      - id: requirements-txt-fixer
       - id: trailing-whitespace
       - id: name-tests-test
         args: [--pytest-test-first]
-      - id: sort-simple-yaml
 
   - repo: https://github.com/pre-commit/pygrep-hooks
     rev: v1.10.0
@@ -48,7 +42,7 @@ repos:
     rev: v3.20.0
     hooks:
       - id: pyupgrade
-        args: ["--py37-plus"]
+        args: ["--py310-plus"]
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
     # Ruff version.
@@ -91,3 +85,21 @@ repos:
       - id: bandit
         args: ["-c", "pyproject.toml"]
         additional_dependencies: ["bandit[toml]"]
+
+  # find committed secrets (tokens, passwords, keys)
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
+
+  # confidentiality guards
+  - repo: local
+    hooks:
+      - id: forbid-molecule-files
+        name: forbid molecule files outside public fixtures
+        entry: >-
+          Molecule/structure files are only allowed in tests/conftest/, posebusters/datasets/ or
+          docs/source/inputs/, and must be public data. Never commit Bioprojet structures.
+        language: fail
+        files: (?i)\.(sdf|sd|mol|mol2|pdb|pdbqt|cif|mmcif|mae|maegz|smi|smiles|xyz)(\.gz)?$
+        exclude: ^(tests/conftest/|posebusters/datasets/|docs/source/inputs/)
