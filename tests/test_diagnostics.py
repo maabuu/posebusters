@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-from io import StringIO
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
-import pandas as pd
 import pytest
 from rdkit.Chem import Conformer, MolFromPDBBlock, MolFromSmiles, SDWriter
 
@@ -13,7 +11,7 @@ from posebusters.diagnostics import create_diagnostic_output, diagnose_module
 from posebusters.modules.distance_geometry import check_geometry
 from posebusters.modules.flatness import check_flatness, nonflat
 from posebusters.modules.intermolecular_distance import check_intermolecular_distance
-from posebusters.posebusters import DiagnosticResultTuple, PoseBusters, ResultTuple
+from posebusters.posebusters import PoseBusters
 
 GEOMETRY_MODULE: dict[str, Any] = {
     "name": "Geometry",
@@ -198,7 +196,7 @@ def test_create_diagnostic_output_contains_atom_ids_and_metrics(mol_pip_wrong):
     assert "minimum required: 0.050 Å" in text
 
 
-def test_cli_diagnose_multi_sdf(tmp_path, mol_pip_ideal, mol_pip_wrong):
+def test_cli_diagnose_multi_sdf(tmp_path, mol_pip_ideal, mol_pip_wrong, capsys):
     sdf_path = tmp_path / "poses.sdf"
     mol_pip_ideal.SetProp("_Name", "good_pose")
     mol_pip_wrong.SetProp("_Name", "bad_pose")
@@ -206,14 +204,8 @@ def test_cli_diagnose_multi_sdf(tmp_path, mol_pip_ideal, mol_pip_wrong):
         writer.write(mol_pip_ideal)
         writer.write(mol_pip_wrong)
 
-    output = StringIO()
-    bust(
-        [Path(sdf_path)],
-        config=Path("posebusters/config/mol_fast.yml"),
-        outfmt="diagnostic",
-        output=output,
-    )
-    text = output.getvalue()
+    bust([Path(sdf_path)], config=Path("posebusters/config/mol_fast.yml"), terminal="diagnostic")
+    text = capsys.readouterr().out
 
     assert "good_pose" in text
     assert "bad_pose" in text
@@ -223,19 +215,12 @@ def test_cli_diagnose_multi_sdf(tmp_path, mol_pip_ideal, mol_pip_wrong):
 
 
 def test_diagnose_mode_preserves_standard_results(mol_pip_wrong):
-    buster = PoseBusters("mol_fast")
-    buster.file_paths = pd.DataFrame([[mol_pip_wrong, None, None]], columns=["mol_pred", "mol_true", "mol_cond"])
-    normal = list(buster._run())
-
-    buster.file_paths = pd.DataFrame([[mol_pip_wrong, None, None]], columns=["mol_pred", "mol_true", "mol_cond"])
-    diagnosed = list(buster._run(diagnose=True))
+    normal = list(PoseBusters("mol_fast").iter_results([mol_pip_wrong], extended=False))
+    diagnosed = list(PoseBusters("mol_fast").iter_results([mol_pip_wrong], extended=True))
 
     assert len(normal) == len(diagnosed) == 1
-    normal_key, normal_results = cast(ResultTuple, normal[0])
-    diagnosed_key, diagnosed_results, context = cast(DiagnosticResultTuple, diagnosed[0])
-    assert diagnosed_key == normal_key
-    assert diagnosed_results == normal_results
-    assert context.diagnostics
+    assert normal[0].record == diagnosed[0].record
+    assert diagnosed[0].diagnostics
 
 
 def test_diagnose_reports_failed_check_without_details():
@@ -318,22 +303,16 @@ def test_diagnose_reports_summary_alongside_detailed_diagnostic(
     assert summary[0].check == "Other check"
 
 
-def test_diagnostic_output_format_includes_short_result_and_details(tmp_path, mol_pip_wrong):
+def test_diagnostic_output_format_includes_short_result_and_details(tmp_path, mol_pip_wrong, capsys):
     sdf_path = tmp_path / "bad_pose.sdf"
     mol_pip_wrong.SetProp("_Name", "bad_pose")
     with SDWriter(str(sdf_path)) as writer:
         writer.write(mol_pip_wrong)
 
-    output = StringIO()
-    bust(
-        [Path(sdf_path)],
-        config=Path("posebusters/config/mol_fast.yml"),
-        outfmt="diagnostic",
-        output=output,
-    )
-    text = output.getvalue()
+    bust([Path(sdf_path)], config=Path("posebusters/config/mol_fast.yml"), terminal="diagnostic")
+    text = capsys.readouterr().out
 
     assert "bad_pose" in text
-    assert "passes (" in text
+    assert "passed" in text
     assert f"Diagnostics for {sdf_path} | molecule: bad_pose | position: 0" in text
     assert "Non-aromatic ring non-flatness" in text

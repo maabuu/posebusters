@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import pandas as pd
 from rdkit.Chem.rdchem import Mol
 
 from .modules.distance_geometry import col_bape, col_bpe, col_pe
+from .scoring import NO_SEVERITY, NOT_EVALUATED, CheckEvaluator
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,8 @@ class Diagnostic:
     ligand_atoms: tuple[AtomRef, ...] = ()
     condition_atoms: tuple[AtomRef, ...] = ()
     metrics: dict[str, Any] = field(default_factory=dict)
+    severity: str = ""
+    check_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -111,6 +114,55 @@ def diagnose_module(
         )
 
     return diagnostics
+
+
+def annotate_diagnostics(
+    diagnostics: list[Diagnostic],
+    config: dict[str, Any],
+    results: list[tuple[str, str, Any]],
+) -> list[Diagnostic]:
+    """Add check severities to diagnostics and report checks that could not be evaluated.
+
+    Args:
+        diagnostics: Diagnostics of the failed checks of one pose.
+        config: Compiled configuration with ``checks`` (see `posebusters.config_loader.load_config`).
+        results: Raw results of the pose as ``(module id, output, value)`` tuples.
+
+    Returns:
+        The diagnostics with their ``check_id`` and ``severity`` set, followed by one ``not_evaluated`` diagnostic per
+        check of the pass/fail table that could not be evaluated, with the reason in ``metrics``.
+    """
+    checks = config.get("checks") or {}
+    if not checks:
+        return diagnostics
+
+    evaluator = CheckEvaluator(config, results)
+    by_name = {(c["module_name"], c["label"] or c["output"]): check_id for check_id, c in checks.items()}
+    annotated = []
+    for diagnostic in diagnostics:
+        check_id = by_name.get((diagnostic.module, diagnostic.check))
+        if check_id is None:
+            annotated.append(diagnostic)
+            continue
+        result = evaluator.evaluate(check_id)
+        if result.outcome == NOT_EVALUATED:
+            continue
+        annotated.append(replace(diagnostic, severity=result.severity, check_id=check_id))
+
+    for check_id, check in checks.items():
+        result = evaluator.evaluate(check_id)
+        if check["summary"] and result.outcome == NOT_EVALUATED:
+            annotated.append(
+                Diagnostic(
+                    module=check["module_name"],
+                    check=check["label"] or check["output"],
+                    kind="not_evaluated",
+                    metrics={"reason": result.reason},
+                    severity=result.severity,
+                    check_id=check_id,
+                )
+            )
+    return annotated
 
 
 def create_diagnostic_output(key: tuple[str, str, int], diagnostics: list[Diagnostic]) -> str:
@@ -350,7 +402,9 @@ def _condition_atom_ref(mol: Mol, atom_id: int) -> AtomRef:
 
 
 def _format_diagnostic(diagnostic: Diagnostic) -> list[str]:
-    lines = [f"  {diagnostic.check}:"]
+    show_severity = diagnostic.severity and diagnostic.severity != NO_SEVERITY
+    severity = f" [{diagnostic.severity}]" if show_severity else ""
+    lines = [f"  {diagnostic.check}{severity}:"]
     ligand_atoms = _format_atoms(diagnostic.ligand_atoms)
     condition_atoms = _format_atoms(diagnostic.condition_atoms)
     metrics = diagnostic.metrics
@@ -394,6 +448,8 @@ def _format_diagnostic(diagnostic: Diagnostic) -> list[str]:
         lines.append(f"    maximum allowed distance: {metrics['max_distance']:.3f} Å")
     elif diagnostic.kind == "summary":
         lines.append("    failed (no additional diagnostic details)")
+    elif diagnostic.kind == "not_evaluated":
+        lines.append(f"    not evaluated: {metrics.get('reason') or 'unknown reason'}")
 
     return lines
 

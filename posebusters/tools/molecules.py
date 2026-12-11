@@ -3,20 +3,151 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from itertools import combinations
 from logging import getLogger
 
 import numpy as np
 from rdkit import RDLogger
 from rdkit.Chem.AllChem import AssignBondOrdersFromTemplate
 from rdkit.Chem.Lipinski import HAcceptorSmarts, HDonorSmarts
-from rdkit.Chem.rdchem import AtomValenceException, Bond, Conformer, GetPeriodicTable, Mol, RWMol
+from rdkit.Chem.rdchem import (
+    Atom,
+    AtomValenceException,
+    Bond,
+    BondType,
+    Conformer,
+    GetPeriodicTable,
+    Mol,
+    RWMol,
+)
 from rdkit.Chem.rdForceFieldHelpers import UFFGetMoleculeForceField
 from rdkit.Chem.rdMolAlign import GetBestAlignmentTransform
 from rdkit.Chem.rdmolfiles import MolFromSmarts
-from rdkit.Chem.rdmolops import AddHs, RemoveHs, RemoveStereochemistry, RenumberAtoms, SanitizeMol
+from rdkit.Chem.rdmolops import (
+    AddHs,
+    DetectChemistryProblems,
+    RemoveHs,
+    RemoveStereochemistry,
+    RenumberAtoms,
+    SanitizeFlags,
+    SanitizeMol,
+)
 from rdkit.Chem.rdMolTransforms import TransformConformer
 
 logger = getLogger(__name__)
+
+SANITIZE_FALLBACKS = ("none", "no_kekulize", "repair")
+_MAX_REPAIR_SITES = 12
+
+
+def _sanitizes(mol: Mol, ops: SanitizeFlags = SanitizeFlags.SANITIZE_ALL) -> Mol | None:
+    """Return a sanitized copy of a molecule, or None if sanitization fails. The input is not modified."""
+    mol = deepcopy(mol)
+    RDLogger.DisableLog("rdApp.*")  # type: ignore[attr-defined]
+    try:
+        flags = SanitizeMol(mol, sanitizeOps=ops, catchErrors=True)
+    finally:
+        RDLogger.EnableLog("rdApp.*")  # type: ignore[attr-defined]
+    return mol if flags == SanitizeFlags.SANITIZE_NONE else None
+
+
+def _is_aromatic_atom(atom: Atom) -> bool:
+    """Whether an atom is flagged aromatic or has an aromatic bond (unsanitized files often set only the bond)."""
+    return atom.GetIsAromatic() or any(b.GetBondType() == BondType.AROMATIC for b in atom.GetBonds())
+
+
+def repair_kekulization(mol: Mol) -> Mol | None:
+    """Try to make a molecule that fails kekulization kekulizable with a minimal, deterministic change.
+
+    Only molecules whose sole problems are kekulization problems are repaired.
+    Repairs are tried in this order, atoms in index order, and the first one that sanitizes is returned:
+    one hydrogen on one aromatic nitrogen, hydrogens on two aromatic nitrogens, then a +1 charge on one
+    three-connected aromatic nitrogen.
+
+    Args:
+        mol: Molecule that fails RDKit kekulization.
+
+    Returns:
+        Sanitized repaired copy of the molecule, or None if no repair works. The input is not modified.
+    """
+    if _sanitizes(mol) is not None:
+        return None
+
+    RDLogger.DisableLog("rdApp.*")  # type: ignore[attr-defined]
+    try:
+        problems = {p.GetType() for p in DetectChemistryProblems(deepcopy(mol))}
+    finally:
+        RDLogger.EnableLog("rdApp.*")  # type: ignore[attr-defined]
+    if not problems or not problems <= {"AtomKekulizeException", "KekulizeException"}:
+        return None
+
+    candidates = [
+        a.GetIdx()
+        for a in mol.GetAtoms()
+        if a.GetAtomicNum() == 7 and _is_aromatic_atom(a) and a.GetFormalCharge() == 0  # noqa: PLR2004
+    ]
+    if len(candidates) > _MAX_REPAIR_SITES:
+        return None
+
+    def _add_hydrogens(indices: tuple[int, ...]) -> Mol | None:
+        rwmol = RWMol(mol)
+        for idx in indices:
+            atom = rwmol.GetAtomWithIdx(idx)
+            atom.SetNumExplicitHs(atom.GetNumExplicitHs() + 1)
+            atom.SetNoImplicit(True)
+        return _sanitizes(rwmol.GetMol())
+
+    for size in (1, 2):
+        for indices in combinations(candidates, size):
+            repaired = _add_hydrogens(indices)
+            if repaired is not None:
+                return repaired
+
+    for idx in candidates:
+        if mol.GetAtomWithIdx(idx).GetDegree() != 3:  # noqa: PLR2004
+            continue
+        rwmol = RWMol(mol)
+        rwmol.GetAtomWithIdx(idx).SetFormalCharge(1)
+        repaired = _sanitizes(rwmol.GetMol())
+        if repaired is not None:
+            return repaired
+
+    return None
+
+
+def sanitize_with_fallback(mol: Mol, fallback: str = "none") -> tuple[Mol | None, str]:
+    """Sanitize a copy of a molecule, falling back to a weaker sanitization if full sanitization fails.
+
+    Args:
+        mol: Molecule to sanitize. It is not modified.
+        fallback: ``"none"`` (full sanitization only), ``"no_kekulize"`` (retry without the kekulization step,
+            keeping the bonds as given) or ``"repair"`` (retry on the molecule returned by `repair_kekulization`).
+
+    Returns:
+        Tuple of the sanitized copy (None if every attempt failed) and the fallback used
+        (``""`` when full sanitization worked).
+    """
+    if fallback not in SANITIZE_FALLBACKS:
+        raise ValueError(f"Unknown sanitize fallback {fallback!r}. Use one of {SANITIZE_FALLBACKS}.")
+
+    sanitized = _sanitizes(mol)
+    if sanitized is not None:
+        return sanitized, ""
+    if fallback == "no_kekulize":
+        flagged = RWMol(mol)
+        for atom in flagged.GetAtoms():
+            if _is_aromatic_atom(atom):
+                atom.SetIsAromatic(True)
+        for bond in flagged.GetBonds():
+            if bond.GetBondType() == BondType.AROMATIC:
+                bond.SetIsAromatic(True)
+        ops = SanitizeFlags.SANITIZE_ALL ^ SanitizeFlags.SANITIZE_KEKULIZE ^ SanitizeFlags.SANITIZE_SETAROMATICITY
+        sanitized = _sanitizes(flagged.GetMol(), ops=ops)
+        return sanitized, "no_kekulize" if sanitized is not None else ""
+    if fallback == "repair":
+        repaired = repair_kekulization(mol)
+        return repaired, "repaired" if repaired is not None else ""
+    return None, ""
 
 
 def copy_pos_to_template_mol(mol_ref: Mol, mol_pos: Mol) -> Mol:

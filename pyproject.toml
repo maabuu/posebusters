@@ -27,6 +27,11 @@ requires-python = ">=3.10"
 dynamic = ["version", "description"]
 dependencies = ['rdkit >= 2024.9', 'pandas', 'numpy', 'pyyaml']
 
+[project.optional-dependencies]
+xlsx = ["openpyxl"]
+feather = ["pyarrow"]
+all = ["openpyxl", "pyarrow"]
+
 [dependency-groups]
 dev = [
     "ruff",
@@ -34,7 +39,7 @@ dev = [
     "pandas-stubs>=2.2.2.240807",
     "types-pyyaml>=6.0.12.20250915",
 ]
-test = ["pytest", "pytest-cov", "mypy"]
+test = ["pytest", "pytest-cov", "mypy", "openpyxl", "pyarrow"]
 docs = [
     "ipykernel>=6.31.0",
     "ipython",

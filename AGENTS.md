@@ -21,12 +21,18 @@ protein-ligand clashes, volume overlap, RMSD to a reference, and so on.
   indexed by `(file, molecule, position)`.
 - `posebusters/modules/`: one file per check. Each `check_*` function takes some of `mol_pred`,
   `mol_true` and `mol_cond` (RDKit `Mol`) plus keyword parameters, and returns `{"results": {...}}`.
-- `posebusters/config/*.yml`: check suites (`mol`, `gen`, `regen`, `dock`, `redock` and `*_fast`
-  versions). Each entry has `name`, `function` (a key of `module_dict`), `parameters`,
-  `chosen_binary_test_output`, `rename_outputs`, and optionally `rename_suffix`.
-- `posebusters/tools/`: shared helpers (loading molecules, protein handling, InChI, stats, output formatting).
+- `posebusters/config/defaults.yml`: catalog of modules and checks (schema version 2) with parameters,
+ categories, dependencies and severities. `posebusters/config/<mode>.yml` (`mol`, `gen`, `regen`, `dock`,
+ `redock` and `*_fast` versions) select checks from it. A custom file (mode `custom`) merges over a base.
+- `posebusters/config_loader.py`: loads, merges, validates and compiles configurations (it still produces the
+ legacy `modules` list) and the configuration hash. `posebusters/scoring.py`: outcomes, severities and
+ category/overall aggregation.
+- `posebusters/results.py`: run metadata and pose results (standard row, check rows, diagnostics, JSON views).
+- `posebusters/output.py`: result file registry, validation before a run, and writers (csv, xlsx, feather, json, html).
+- `posebusters/terminal.py`: terminal print (`short` / `verbose` / `diagnostic` / `none`) and optional log file.
+- `posebusters/tools/`: shared helpers (loading molecules, protein handling, InChI, stats).
 - `posebusters/diagnostics.py`, `posebusters/html_report.py`: per-pose failure diagnostics and the HTML report.
-- `posebusters/cli.py`: the `bust` command-line tool (`bust pred.sdf -l true.sdf -p protein.pdb`, `bust -t table.csv`).
+- `posebusters/cli.py`: the `bust` command-line tool (`bust pred.sdf -l true.sdf -p protein.pdb --output results.csv`).
 - `posebusters/datasets/`: a small set of public PDB examples (1ia1, 1of6, 1s3v, 1uou).
 - `tests/`: pytest tests. `tests/conftest/` holds public test structures.
 - `docs/`: Sphinx documentation. `docs/source/inputs/` holds public example structures.
@@ -37,10 +43,16 @@ protein-ligand clashes, volume overlap, RMSD to a reference, and so on.
    The function signature decides which molecules it receives. Return `{"results": {...}}` with the
    boolean pass/fail keys and any numeric details.
 2. Register it in `module_dict` in `posebusters/posebusters.py`, and export it from `posebusters/__init__.py`
-   if it is public.
-3. Add it to the relevant `config/*.yml` files. Set the thresholds there, not hard-coded in the function.
-4. Add tests in `tests/test_modules/test_<name>.py` using only public structures.
-5. If the change affects results, add diagnostics support in `diagnostics.py` and update `docs/source/checks.rst`.
+ if it is public.
+3. Declare it in `posebusters/config/defaults.yml`: a `modules` entry (function and parameters) and one `checks`
+ entry per boolean output (category, severity, and optionally `requires`, `metric`, `grading`,
+ `not_applicable_when`). Set the thresholds and severities there, not hard-coded in the function.
+4. Select the check in the relevant mode files (`config/<mode>.yml`). Their `checks` list sets the column order.
+ `tests/test_mode_regression.py` guards the pass/fail columns of every mode; regenerate its expected files
+ only for intended changes.
+5. Add tests in `tests/test_modules/test_<name>.py` using only public structures.
+6. If the change affects results, add diagnostics support in `diagnostics.py` and update `docs/source/checks.rst`
+ and `docs/source/configuration.rst`.
 
 ## Development
 

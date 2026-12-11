@@ -16,34 +16,36 @@ from rdkit.Chem.rdForceFieldHelpers import (
     UFFHasAllMoleculeParams,
     UFFOptimizeMoleculeConfs,
 )
-from rdkit.Chem.rdmolops import AddHs, AssignStereochemistryFrom3D, SanitizeMol
+from rdkit.Chem.rdmolops import AddHs, AssignStereochemistryFrom3D
 
 from ..tools.inchi import get_inchi
 from ..tools.logging import CaptureLogger
-from ..tools.molecules import add_hydrogens_with_uff_positions
+from ..tools.molecules import add_hydrogens_with_uff_positions, sanitize_with_fallback
 
 logger = logging.getLogger(__name__)
 
 
-_empty_results = {
+_empty_results: dict[str, dict[str, float | bool | str]] = {
     "results": {
         "num_h_added": float("nan"),
         "mol_pred_energy": float("nan"),
         "ensemble_avg_energy": float("nan"),
         "energy_ratio": float("nan"),
         "energy_ratio_passes": float("nan"),
+        "sanitization_fallback": "",
     }
 }
 
 
-def check_energy_ratio(
+def check_energy_ratio(  # noqa: PLR0913
     mol_pred: Mol,
     threshold_energy_ratio: float = 7.0,
     ensemble_number_conformations: int = 100,
     inchi_strict: bool = False,
     epsilon=1e-10,
     num_threads=0,
-) -> dict[str, dict[str, float | bool]]:
+    sanitize_fallback: str = "none",
+) -> dict[str, dict[str, float | bool | str]]:
     """Check whether the internal energy of a molecular conformation is too far from its ground state.
 
     Notes:
@@ -62,18 +64,21 @@ def check_energy_ratio(
         inchi_strict: Whether to treat warnings in the InChI generation as errors. Defaults to False.
         num_threads: The number of threads to use for energy minimization.
             By default, the number of available cores is used.
+        sanitize_fallback: What to do if sanitization fails: ``"none"`` (return empty results), ``"no_kekulize"``
+            or ``"repair"`` (compute the energy of the repaired molecule, see `repair_kekulization`).
+            Defaults to "none".
 
     Returns:
         PoseBusters results dictionary.
     """
-    mol_pred = deepcopy(mol_pred)
-
-    try:
-        assert mol_pred.GetNumConformers() > 0, "Molecule does not have a conformer."
-        assert not SanitizeMol(mol_pred, catchErrors=True), "Molecule does not sanitize."
-    except Exception as e:
-        logger.warning("Energy ratio module failed because %s", e)
-        return _empty_results
+    if mol_pred.GetNumConformers() == 0:
+        logger.warning("Energy ratio module failed because Molecule does not have a conformer.")
+        return deepcopy(_empty_results)
+    sanitized, fallback_used = sanitize_with_fallback(mol_pred, sanitize_fallback)
+    if sanitized is None:
+        logger.warning("Energy ratio module failed because Molecule does not sanitize.")
+        return deepcopy(_empty_results)
+    mol_pred = sanitized
 
     try:
         with CaptureLogger():
@@ -85,16 +90,16 @@ def check_energy_ratio(
         assert UFFHasAllMoleculeParams(mol_pred), "UFF parameters missing for molecule."
     except Exception as e:
         logger.warning("Energy ratio module failed because %s", e)
-        return _empty_results
+        return deepcopy(_empty_results)
 
     try:
         inchi = get_inchi(mol_pred, inchi_strict=inchi_strict)
     except InchiReadWriteError as e:
         logger.warning("Energy ratio module failed because InChI creation failed for molecule: %s", e)
-        return _empty_results
+        return deepcopy(_empty_results)
     except Exception as e:
         logger.warning("Energy ratio module failed because InChI creation failed for molecule: %s", e)
-        return _empty_results
+        return deepcopy(_empty_results)
 
     try:
         energies = get_energies(inchi, ensemble_number_conformations, num_threads)
@@ -116,6 +121,7 @@ def check_energy_ratio(
         "ensemble_avg_energy": mean_energy,
         "energy_ratio": energy_ratio,
         "energy_ratio_passes": energy_ratio_passes,
+        "sanitization_fallback": fallback_used,
     }
     return {"results": results}
 

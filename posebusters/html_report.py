@@ -1,20 +1,21 @@
-"""Self-contained HTML reporting for PoseBusters diagnostics."""
+"""Self-contained HTML report of PoseBusters results, with atom-level diagnostics in its extended version."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
 from html import escape
 from math import isfinite
 from typing import Any
 
 import numpy as np
-import pandas as pd
 from rdkit import Chem
 from rdkit.Chem import rdDepictor
 from rdkit.Chem.Draw import rdMolDraw2D
 from rdkit.Chem.rdchem import Atom, Mol
 
 from .diagnostics import AtomRef, Diagnostic
+from .results import PoseResult, run_summary
+from .scoring import FAIL, NO_SEVERITY, NOT_EVALUATED, CheckResult
 
 _ATOM_PALETTE = rdMolDraw2D.MolDrawOptions().getAtomPalette()
 _HIGHLIGHT_COLOUR = "#D95F02"
@@ -24,46 +25,55 @@ _MIN_DISTANCE_PAIR_ATOMS = 2
 _MIN_ANGLE_ATOMS = 3
 
 
-@dataclass(frozen=True)
-class HtmlPoseResult:
-    """Results and molecular context for one pose in an HTML report."""
+def create_html_report(
+    poses: list[PoseResult],
+    config: Mapping[str, Any],
+    run_info: Mapping[str, Any] | None = None,
+    extended: bool = True,
+    summary: Mapping[str, Any] | None = None,
+) -> str:
+    """Create a self-contained HTML report for one or more poses.
 
-    key: tuple[str, str, int]
-    results: pd.DataFrame
-    diagnostics: tuple[Diagnostic, ...]
-    mol_pred: Mol | None
-    mol_cond: Mol | None
+    Args:
+        poses: Results of the poses.
+        config: Compiled configuration (labels and categories of the checks).
+        run_info: Run metadata shown at the top (see `posebusters.results.RunMetadata.as_dict`).
+        extended: Whether to add the atom-level diagnostics and depictions of the poses with issues.
+        summary: Run summary (see `posebusters.results.run_summary`); computed from the poses if not given.
 
-
-def create_html_report(poses: list[HtmlPoseResult]) -> str:
-    """Create a self-contained HTML diagnostic report for one or more poses."""
-    summaries = [_summarise_pose(pose) for pose in poses]
-    num_pass = sum(summary[0] for summary in summaries)
-    num_fail = len(poses) - num_pass
-
+    Poses get a detail section when a check failed or was not evaluated, or when their severity is not ``none``.
+    """
+    summary = summary or run_summary(poses)
     body = [
         "<!doctype html>",
         "<html><head><meta charset='utf-8'>",
-        "<title>PoseBusters diagnostic report</title>",
+        "<title>PoseBusters report</title>",
         f"<style>{_CSS}</style></head><body>",
-        "<h1>PoseBusters diagnostic report</h1>",
-        "<p class='notice'><strong>Numbering:</strong> ligand and conditioning "
-        "atom IDs are RDKit indices (0-based).</p>",
+        "<h1>PoseBusters report</h1>",
+    ]
+    if run_info:
+        body.append(_run_table(run_info))
+    if extended:
+        body.append(
+            "<p class='notice'><strong>Numbering:</strong> ligand and conditioning atom IDs are RDKit indices "
+            "(0-based).</p>"
+        )
+    body += [
         "<div class='stats'>",
-        _stat_card("Poses", len(poses)),
-        _stat_card("Passing", num_pass),
-        _stat_card("Failing", num_fail),
+        _stat_card("Poses", summary["number_poses"]),
+        _stat_card("Passing", summary["number_passed"]),
+        _stat_card("Failing", summary["number_failed"]),
         "</div>",
         "<h2>Summary</h2>",
-        _summary_table(poses, summaries),
+        _summary_table(poses, config),
     ]
 
-    failing = [(pose, summary) for pose, summary in zip(poses, summaries) if not summary[0]]
-    if failing:
-        body.append("<h2>Failed poses</h2>")
-        for index, (pose, summary) in enumerate(zip(poses, summaries)):
-            if not summary[0]:
-                body.append(_pose_section(index, pose, summary))
+    detailed = [index for index, pose in enumerate(poses) if _needs_section(pose)]
+    if detailed:
+        all_failed = all(not poses[i].summary.passed for i in detailed)
+        body.append("<h2>Failed poses</h2>" if all_failed else "<h2>Poses with issues</h2>")
+        for index in detailed:
+            body.append(_pose_section(index, poses[index], config, extended))
     else:
         body.append("<p class='pass-box'>All poses passed the selected PoseBusters checks.</p>")
 
@@ -71,54 +81,125 @@ def create_html_report(poses: list[HtmlPoseResult]) -> str:
     return "\n".join(body)
 
 
-def _summarise_pose(pose: HtmlPoseResult) -> tuple[bool, int, int, tuple[str, ...]]:
-    passes = int(pose.results.sum(axis=1).iloc[0])
-    total = len(pose.results.columns)
-    passed = bool(pose.results.all(axis=1).iloc[0])
-    failed_checks = tuple(dict.fromkeys(diagnostic.check for diagnostic in pose.diagnostics))
-    return passed, passes, total, failed_checks
+def _issues(pose: PoseResult) -> dict[str, CheckResult]:
+    """Checks that did not pass (failed or not evaluated) or have a severity."""
+    return {
+        check_id: result
+        for check_id, result in pose.checks.items()
+        if result.outcome in (FAIL, NOT_EVALUATED) or result.severity != NO_SEVERITY
+    }
 
 
-def _summary_table(poses: list[HtmlPoseResult], summaries: list[tuple[bool, int, int, tuple[str, ...]]]) -> str:
+def _needs_section(pose: PoseResult) -> bool:
+    return not pose.summary.passed or pose.summary.overall_severity != NO_SEVERITY or bool(_issues(pose))
+
+
+def _label(config: Mapping[str, Any], check_id: str) -> str:
+    check = (config.get("checks") or {}).get(check_id) or {}
+    return str(check.get("label") or check.get("output") or check_id)
+
+
+def _severity_badge(level: str | None) -> str:
+    if not level:
+        return ""
+    return f"<span class='severity sev-{escape(level)}'>{escape(level)}</span>"
+
+
+def _run_table(run_info: Mapping[str, Any]) -> str:
+    mode = str(run_info.get("mode") or "")
+    if run_info.get("mode_requested") and run_info.get("mode_requested") != mode:
+        mode = f"{run_info['mode_requested']} &rarr; {escape(mode)}"
+    else:
+        mode = escape(mode)
+    inputs = run_info.get("inputs") or []
+    shown = "<br>".join(
+        escape(" | ".join(f"{name}: {value}" for name, value in row.items() if value)) for row in inputs[:10]
+    )
+    if len(inputs) > 10:  # noqa: PLR2004
+        shown += f"<br>... ({len(inputs)} inputs)"
+    rows = [
+        ("PoseBusters", escape(str(run_info.get("posebusters_version") or ""))),
+        ("Mode", mode),
+        ("Configuration file", escape(str(run_info.get("config_file") or "built-in"))),
+        ("Configuration hash", f"<code>{escape(str(run_info.get('config_hash') or ''))}</code>"),
+        ("Created", escape(str(run_info.get("created_at") or ""))),
+        ("Inputs", shown or "-"),
+    ]
+    if run_info.get("part") is not None:
+        rows.append(("Part", f"{run_info['part']} of {run_info.get('number_parts') or '?'}"))
+    cells = "".join(f"<tr><th>{name}</th><td>{value}</td></tr>" for name, value in rows)
+    return f"<table class='run'><tbody>{cells}</tbody></table>"
+
+
+def _summary_table(poses: list[PoseResult], config: Mapping[str, Any]) -> str:
     rows = []
-    for index, (pose, summary) in enumerate(zip(poses, summaries)):
-        passed, passes, total, failed_checks = summary
-        file_name, molecule_name, position = pose.key
-        label = molecule_name or f"pose {position}"
-        href = "" if passed else f"<a href='#pose-{index}'>{escape(label)}</a>"
-        molecule = escape(label) if passed else href
-        status_class = "pass" if passed else "fail"
-        status = "PASS" if passed else "FAIL"
-        failed = ", ".join(escape(check) for check in failed_checks) or "-"
+    for index, pose in enumerate(poses):
+        summary = pose.summary
+        label = pose.molecule or f"pose {pose.position}"
+        molecule = f"<a href='#pose-{index}'>{escape(label)}</a>" if _needs_section(pose) else escape(label)
+        status_class = "pass" if summary.passed else "fail"
+        status = "PASS" if summary.passed else "FAIL"
+        issues = ", ".join(escape(_label(config, check_id)) for check_id in _issues(pose)) or "-"
         rows.append(
             "<tr>"
-            f"<td>{escape(file_name)}</td>"
+            f"<td>{escape(str(pose.inputs.get('mol_pred') or ''))}</td>"
             f"<td>{molecule}</td>"
-            f"<td>{position}</td>"
+            f"<td>{pose.position}</td>"
             f"<td><span class='status {status_class}'>{status}</span></td>"
-            f"<td>{passes} / {total}</td>"
-            f"<td>{failed}</td>"
+            f"<td>{_severity_badge(summary.overall_severity)}</td>"
+            f"<td>{summary.number_passed} / {summary.number_checks}</td>"
+            f"<td>{issues}</td>"
             "</tr>"
         )
     return (
-        "<table><thead><tr><th>File</th><th>Molecule</th><th>Position</th><th>Status</th>"
-        "<th>Passed</th><th>Failed checks</th></tr></thead><tbody>" + "".join(rows) + "</tbody></table>"
+        "<table><thead><tr><th>File</th><th>Molecule</th><th>Position</th><th>Status</th><th>Severity</th>"
+        "<th>Passed</th><th>Issues</th></tr></thead><tbody>" + "".join(rows) + "</tbody></table>"
     )
 
 
-def _pose_section(index: int, pose: HtmlPoseResult, summary: tuple[bool, int, int, tuple[str, ...]]) -> str:
-    _, passes, total, _ = summary
-    file_name, molecule_name, position = pose.key
-    label = molecule_name or f"pose {position}"
-    highlighted = sorted({atom.index for diagnostic in pose.diagnostics for atom in diagnostic.ligand_atoms})
+def _check_table(pose: PoseResult, config: Mapping[str, Any]) -> str:
+    rows = []
+    for check_id, result in _issues(pose).items():
+        value = "" if result.value is None else f"{result.value:.3g}"
+        rows.append(
+            "<tr>"
+            f"<td>{escape(_label(config, check_id))}</td>"
+            f"<td>{escape(result.outcome)}</td>"
+            f"<td>{_severity_badge(result.severity)}</td>"
+            f"<td>{escape(value)}</td>"
+            f"<td>{escape(result.reason)}</td>"
+            "</tr>"
+        )
+    return (
+        "<table class='checks'><thead><tr><th>Check</th><th>Outcome</th><th>Severity</th><th>Value</th>"
+        "<th>Reason</th></tr></thead><tbody>" + "".join(rows) + "</tbody></table>"
+    )
+
+
+def _pose_section(index: int, pose: PoseResult, config: Mapping[str, Any], extended: bool) -> str:
+    summary = pose.summary
+    label = pose.molecule or f"pose {pose.position}"
+    file_name = str(pose.inputs.get("mol_pred") or "")
+    categories = ", ".join(
+        f"{escape(name)} {_severity_badge(level)}" for name, level in summary.categories.items() if level != NO_SEVERITY
+    )
 
     parts = [
         f"<section id='pose-{index}'>",
         f"<h3>{escape(label)}</h3>",
-        f"<p class='meta'>{escape(file_name)} | position {position} | passes {passes} / {total}</p>",
+        f"<p class='meta'>{escape(file_name)} | position {pose.position} | passes {summary.number_passed} / "
+        f"{summary.number_checks} | severity {_severity_badge(summary.overall_severity)}</p>",
     ]
+    if categories:
+        parts.append(f"<p class='meta'>categories: {categories}</p>")
+    parts.append(_check_table(pose, config))
+    if not extended:
+        parts.append("</section>")
+        return "".join(parts)
 
-    grouped_diagnostics = _group_diagnostics(pose.diagnostics)
+    diagnostics = tuple(d for d in pose.diagnostics if d.kind not in ("summary", "not_evaluated"))
+    highlighted = sorted({atom.index for diagnostic in diagnostics for atom in diagnostic.ligand_atoms})
+    grouped_diagnostics = _group_diagnostics(diagnostics)
     visual_groups = [
         diagnostics
         for _, diagnostics in grouped_diagnostics
@@ -134,13 +215,10 @@ def _pose_section(index: int, pose: HtmlPoseResult, summary: tuple[bool, int, in
             ]
         )
 
-    for check, diagnostics in grouped_diagnostics:
-        parts.append(f"<div class='diagnostic'><h4>{escape(check)}</h4>")
-        detailed = [diagnostic for diagnostic in diagnostics if diagnostic.kind != "summary"]
-        if not detailed:
-            parts.append("<p>Failed (no additional diagnostic details).</p></div>")
-            continue
-
+    for check, group in grouped_diagnostics:
+        level = next((d.severity for d in group if d.severity and d.severity != "none"), "")
+        parts.append(f"<div class='diagnostic'><h4>{escape(check)} {_severity_badge(level)}</h4>")
+        detailed = list(group)
         visual = _diagnostic_visual(detailed, pose.mol_pred, pose.mol_cond)
         if visual:
             parts.append("<div class='grid'>")
@@ -983,8 +1061,16 @@ code { background: #f5f5f5; padding: 2px 4px; border-radius: 3px; }
 .status { font-weight: bold; padding: 2px 7px; border-radius: 4px; }
 .status.pass { background: #e8f5e9; }
 .status.fail { background: #fdecea; }
+.severity { font-size: .8rem; font-weight: bold; padding: 2px 7px; border-radius: 4px; background: #eee; }
+.sev-none { background: #e8f5e9; }
+.sev-info { background: #e3f2fd; }
+.sev-warning { background: #fff3cd; }
+.sev-error { background: #fdecea; }
+.sev-critical { background: #c62828; color: white; }
 section { border-top: 2px solid #ddd; padding-top: 12px; margin-top: 30px; }
 .meta { color: #666; margin-top: 0; word-break: break-all; }
+table.run { width: auto; }
+table.run th { background: #f4f4f4; white-space: nowrap; }
 .diagnostic { margin: 22px 0 30px; }
 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 16px; align-items: start; }
 .overview { max-width: 560px; }

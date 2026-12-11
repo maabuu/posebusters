@@ -12,8 +12,8 @@ import pandas as pd
 from rdkit.Chem import MolFromSmarts
 from rdkit.Chem.rdchem import Mol
 from rdkit.Chem.rdDistGeom import GetMoleculeBoundsMatrix
-from rdkit.Chem.rdmolops import SanitizeMol
 
+from ..tools.molecules import sanitize_with_fallback
 from ..tools.stats import bape, bpe, pe
 
 logger = getLogger(__name__)
@@ -48,6 +48,9 @@ col_closest_noncov = "shortest_noncovalent_relative_distance"
 col_n_clashes = "number_clashes"
 col_n_good_noncov = "number_valid_noncov_pairs"
 col_clash_result = "no_internal_clash"
+col_max_bond_error = "max_bond_relative_error"
+col_max_angle_error = "max_angle_relative_error"
+col_max_clash_overlap = "max_clash_relative_overlap"
 
 _empty_results = {
     col_n_bonds: np.nan,
@@ -64,6 +67,10 @@ _empty_results = {
     col_closest_noncov: np.nan,
     col_n_clashes: np.nan,
     col_clash_result: np.nan,
+    col_max_bond_error: np.nan,
+    col_max_angle_error: np.nan,
+    col_max_clash_overlap: np.nan,
+    "sanitization_fallback": "",
 }
 
 
@@ -116,6 +123,7 @@ def check_geometry(  # noqa: PLR0913, PLR0915
     ignore_hydrogens: bool = True,
     sanitize: bool = True,
     symmetrize_conjugated_terminal_groups: bool = True,
+    sanitize_fallback: str = "none",
 ) -> dict[str, Any]:
     """Use RDKit distance geometry bounds to check the geometry of a molecule.
 
@@ -132,12 +140,16 @@ def check_geometry(  # noqa: PLR0913, PLR0915
         sanitize: Sanitize molecule before running DG module (recommended). Defaults to True.
         symmetrize_conjugated_terminal_groups: Will symmetrize the lower and upper bounds of the terminal
             conjugated bonds. Defaults to True.
+        sanitize_fallback: What to do if sanitization fails: ``"none"`` (return empty results), ``"no_kekulize"``
+            (sanitize without kekulization, keeping the bonds as given) or ``"repair"`` (use the repaired molecule).
+            Defaults to "none".
 
     Returns:
         PoseBusters results dictionary.
     """
     mol = deepcopy(mol_pred)
     results = _empty_results.copy()
+    fallback_used = ""
 
     if mol.GetNumConformers() == 0:
         logger.warning("Molecule does not have a conformer.")
@@ -148,15 +160,15 @@ def check_geometry(  # noqa: PLR0913, PLR0915
         results[col_angles_result] = True
         results[col_bonds_result] = True
         results[col_clash_result] = True
+        results[col_max_bond_error] = results[col_max_angle_error] = results[col_max_clash_overlap] = 0.0
         return {"results": results}
 
     # sanitize to ensure DG works or manually process molecule
-    try:
-        if sanitize:
-            flags = SanitizeMol(mol)
-            assert flags == 0, f"Sanitization failed with flags {flags}"
-    except Exception:
-        return {"results": results}
+    if sanitize:
+        sanitized, fallback_used = sanitize_with_fallback(mol, sanitize_fallback)
+        if sanitized is None:
+            return {"results": results}
+        mol = sanitized
 
     # get bonds and angles
     bond_set = sorted(_get_bond_atom_indices(mol))  # tuples
@@ -245,6 +257,12 @@ def check_geometry(  # noqa: PLR0913, PLR0915
     results[col_n_good_noncov] = results[col_n_noncov] - results[col_n_clashes]
     results[col_clash_result] = results[col_n_good_noncov] == results[col_n_noncov]
     results[col_closest_noncov] = (df_clash["distance"] / df_clash["lower_bound"]).min()
+
+    # worst relative deviations, on the same scale as the thresholds
+    results[col_max_bond_error] = float(df_bonds[col_pe].abs().max()) if len(df_bonds) else 0.0
+    results[col_max_angle_error] = float(df_angles[col_bape].max()) if len(df_angles) else 0.0
+    results[col_max_clash_overlap] = max(0.0, float(-df_clash[col_bpe].min())) if len(df_clash) else 0.0
+    results["sanitization_fallback"] = fallback_used
 
     return {"results": results, "details": {"bonds": df_bonds, "clash": df_clash, "angles": df_angles}}
 

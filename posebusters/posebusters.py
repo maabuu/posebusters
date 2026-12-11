@@ -4,19 +4,18 @@ from __future__ import annotations
 
 import inspect
 import logging
-from collections.abc import Callable, Generator, Iterable
-from concurrent.futures import ProcessPoolExecutor, as_completed
-from concurrent.futures.process import BrokenProcessPool
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import Future, ProcessPoolExecutor
 from functools import partial
 from math import ceil
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypeAlias
 
 import pandas as pd
 from rdkit.Chem.rdchem import Mol
-from yaml import safe_load
 
-from .diagnostics import Diagnostic, DiagnosticContext, diagnose_module
+from .config_loader import CUSTOM, load_config
+from .diagnostics import Diagnostic, annotate_diagnostics, diagnose_module
 from .modules.distance_geometry import check_geometry
 from .modules.energy_ratio import check_energy_ratio
 from .modules.flatness import check_flatness
@@ -33,6 +32,8 @@ from .modules.sanity import (
 )
 from .modules.sucos import check_sucos
 from .modules.volume_overlap import check_volume_overlap
+from .results import INPUT_NAMES, PoseResult, RawResult, RunMetadata, build_pose_result, results_table
+from .scoring import STATUS_MODULE, CheckEvaluator
 from .tools.loading import get_num_mols, safe_load_mol, safe_supply_mols
 
 logger = logging.getLogger(__name__)
@@ -56,84 +57,60 @@ module_dict: dict[str, Callable] = {
 }
 molecule_args = {"mol_cond", "mol_true", "mol_pred"}
 
-ResultKey = tuple[str, str, int]
-ResultList = list[tuple[str, str, Any]]
-ResultTuple = tuple[ResultKey, ResultList]
-DiagnosticResultTuple = tuple[ResultKey, ResultList, DiagnosticContext]
-ResultDict = dict[ResultKey, ResultList]
+MolInput: TypeAlias = Mol | Path | str
 
 
 class PoseBusters:
     """Class to run all tests on a set of molecules."""
 
     file_paths: pd.DataFrame
-    module_name: list[str]
+    module_id: list[str]
     module_func: list[Callable]
     module_args: list[set[str]]
     fname: list[str]
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
-        config: str | dict[str, Any] = "redock",
+        config: str | Path | dict[str, Any] = "redock",
         top_n: int | None = None,
         max_workers: int | None = 0,
         chunk_size: int | None = 100,
+        config_path: str | Path | None = None,
     ) -> None:
         """Initialize PoseBusters object.
 
         Args:
-            config: Configuration file or dictionary. If a string, it should be one of "dock", "redock", "mol", "gen".
-            top_n: Number of poses to process. If None, all poses are processed.
+            config: A built-in mode ("mol", "dock", "redock", "gen", "regen" or their "_fast" versions), "custom"
+                together with ``config_path``, the path to a YAML configuration file, or a configuration dictionary.
+                See `posebusters.config_loader` for the configuration format.
+            top_n: Number of poses to process per prediction file. If None, all poses are processed.
             max_workers: Maximum number of workers for parallelization. If None, all available cores are used. If 0 or
                 negative, no parallelization is used.
             chunk_size: Number of poses to process per process if parallelization is used. If None, parallelization over
                 files only.
+            config_path: Path to the YAML file of a custom configuration (with ``config="custom"``).
+
+        Raises:
+            ConfigError: If the configuration is invalid.
         """
-
-        if isinstance(config, str) and config in {
-            "dock",
-            "redock",
-            "mol",
-            "gen",
-            "regen",
-            "dock_fast",
-            "redock_fast",
-            "mol_fast",
-            "gen_fast",
-            "regen_fast",
-        }:
-            logger.info("Using default configuration for mode %s.", config)
-            with open(Path(__file__).parent / "config" / f"{config}.yml", encoding="utf-8") as config_file:
-                self.config = safe_load(config_file)
-        elif isinstance(config, dict):
-            logger.info("Using configuration dictionary provided by user.")
-            self.config = config
-        else:
-            logger.error("Configuration %s not valid. Provide 'dock', 'redock', 'mol', 'gen' or a dictionary.", config)
-
-        # Validate that all function names in modules exist in module_dict
-        if "modules" in self.config:
-            invalid_functions = []
-            for module in self.config["modules"]:
-                func_name = module.get("function")
-                if func_name and func_name not in module_dict:
-                    invalid_functions.append(func_name)
-            if invalid_functions:
-                raise ValueError(
-                    f"Invalid function names in config: {invalid_functions}. "
-                    f"Available functions: {sorted(module_dict.keys())}"
-                )
+        if config_path is not None and config == "redock":
+            config = CUSTOM
+        logger.info("Using configuration %s.", config_path or (config if isinstance(config, (str, Path)) else "dict"))
+        self.config = load_config(config, config_path=config_path, functions=module_dict)
 
         self.config["top_n"] = self.config.get("top_n", top_n)
         self.config["max_workers"] = self.config.get("max_workers", max_workers)
         self.config["chunk_size"] = self.config.get("chunk_size", chunk_size)
+        self.file_paths = pd.DataFrame(columns=list(INPUT_NAMES))
+        self.mode_requested: str | None = None
+        self.metadata = RunMetadata.from_config(self.config)
 
     def bust(
         self,
-        mol_pred: Iterable[Mol | Path | str] | Mol | Path | str,
-        mol_true: Mol | Path | str | None = None,
-        mol_cond: Mol | Path | str | None = None,
-        full_report: bool = False,
+        mol_pred: Iterable[MolInput] | MolInput,
+        mol_true: MolInput | None = None,
+        mol_cond: MolInput | None = None,
+        raw: bool = False,
     ) -> pd.DataFrame:
         """Run tests on one or more molecules.
 
@@ -141,185 +118,225 @@ class PoseBusters:
             mol_pred: Generated molecule(s), e.g. de-novo generated molecule or docked ligand, with one or more poses.
             mol_true: True molecule, e.g. crystal ligand, with one or more poses.
             mol_cond: Conditioning molecule, e.g. protein.
-            full_report: Whether to include all columns in the output or only the boolean ones specified in the config.
+            raw: Whether to add the raw module outputs as ``raw.<module>.<output>`` columns.
 
         Notes:
             - Molecules can be provided as rdkit molecule objects or file paths.
 
         Returns:
-            Pandas dataframe with results.
+            One standard row per pose (see `posebusters.results.record_columns`), indexed by (file, molecule,
+            position), with the run metadata in ``df.attrs["posebusters"]``.
         """
-        mol_pred_list: Iterable[Mol | Path | str] = [mol_pred] if isinstance(mol_pred, (Mol, Path, str)) else mol_pred
+        return self._table(self.iter_results(mol_pred, mol_true, mol_cond), raw=raw)
 
-        columns = ["mol_pred", "mol_true", "mol_cond"]
-        self.file_paths = pd.DataFrame([[mol_pred, mol_true, mol_cond] for mol_pred in mol_pred_list], columns=columns)
-        generator = self._run()
-        results = self._collect_in_table(generator, full_report=full_report)
-        return results
-
-    def bust_table(self, mol_table: pd.DataFrame, full_report: bool = False) -> pd.DataFrame:
+    def bust_table(self, mol_table: pd.DataFrame, raw: bool = False) -> pd.DataFrame:
         """Run tests on molecules provided in pandas dataframe as paths or rdkit molecule objects.
 
         Args:
             mol_table: Pandas dataframe with columns "mol_pred", "mol_true", "mol_cond" containing paths to molecules.
-            full_report: Whether to include all columns in the output or only the boolean ones specified in the config.
+            raw: Whether to add the raw module outputs as ``raw.<module>.<output>`` columns.
 
         Returns:
-            Pandas dataframe with results.
+            One standard row per pose, see `bust`.
         """
-        self.file_paths = mol_table
-        generator = self._run()
-        results = self._collect_in_table(generator, full_report=full_report)
-        return results
+        return self._table(self.iter_table(mol_table), raw=raw)
 
-    def _run(self, diagnose: bool = False) -> Generator[ResultTuple | DiagnosticResultTuple]:
-        """Run all tests on molecules provided in file paths.
+    def iter_results(
+        self,
+        mol_pred: Iterable[MolInput] | MolInput,
+        mol_true: MolInput | None = None,
+        mol_cond: MolInput | None = None,
+        extended: bool = False,
+    ) -> Iterator[PoseResult]:
+        """Run tests on one or more molecules and yield one result per pose, in input order.
 
-        Yields:
-            Generator of result dictionaries.
+        Args:
+            mol_pred: Generated molecule(s), with one or more poses.
+            mol_true: True molecule, e.g. crystal ligand, with one or more poses.
+            mol_cond: Conditioning molecule, e.g. protein.
+            extended: Whether to also compute atom-level diagnostics and keep the molecules for depictions.
         """
+        self.set_inputs(mol_pred, mol_true, mol_cond)
+        return self._run(extended=extended)
+
+    def iter_table(self, mol_table: pd.DataFrame, extended: bool = False) -> Iterator[PoseResult]:
+        """Run tests on the inputs listed in a table and yield one result per pose, in input order.
+
+        See `iter_results`.
+        """
+        self.file_paths = mol_table.reindex(columns=list(INPUT_NAMES))
+        return self._run(extended=extended)
+
+    def set_inputs(
+        self,
+        mol_pred: Iterable[MolInput] | MolInput,
+        mol_true: MolInput | None = None,
+        mol_cond: MolInput | None = None,
+    ) -> None:
+        """Set the inputs of the next run, one row per prediction."""
+        mol_pred_list: Iterable[MolInput] = [mol_pred] if isinstance(mol_pred, (Mol, Path, str)) else mol_pred
+        rows = [[pred, mol_true, mol_cond] for pred in mol_pred_list]
+        self.file_paths = pd.DataFrame(rows, columns=list(INPUT_NAMES), dtype=object)
+
+    def estimate_poses(self) -> int:
+        """Number of poses the next run will check (prediction poses, capped by ``top_n`` per input)."""
+        top_n = self.config.get("top_n")
+        total = 0
+        for _, paths in self.file_paths.iterrows():
+            count = get_num_mols(paths["mol_pred"])
+            total += count if top_n is None else min(count, top_n)
+        return total
+
+    def _table(self, poses: Iterable[PoseResult], raw: bool) -> pd.DataFrame:
+        df = results_table(poses, self.config, raw=raw)
+        df.attrs["posebusters"] = self.metadata.as_dict()
+        return df
+
+    def prepare_run(self) -> RunMetadata:
+        """Build the run metadata from the current inputs and initialize the modules."""
+        self.metadata = RunMetadata.from_config(
+            self.config, self.file_paths.to_dict("records"), mode_requested=self.mode_requested
+        )
         self._initialize_modules()
-        # Run diagnostics sequentially to preserve stable pose indices for multi-pose SDF files.
-        if diagnose:
-            yield from self._run_single_thread(diagnose=True)
-            return
+        return self.metadata
+
+    def _run(self, extended: bool = False, *, prepare: bool = True) -> Iterator[PoseResult]:
+        """Run all tests on the molecules in ``file_paths`` and yield the results in input order."""
+        if prepare:
+            self.prepare_run()
 
         max_workers = self.config.get("max_workers", None)
         chunk_size = self.config.get("chunk_size", 100)
         if max_workers is not None and max_workers <= 0:
-            yield from self._run_single_thread()
-        elif chunk_size is None:
-            yield from self._run_parallel_over_files(max_workers=max_workers)
+            for input_index, (_, paths) in enumerate(self.file_paths.iterrows()):
+                yield from self._run_multiple_poses(paths, input_index, extended=extended)
         else:
-            yield from self._run_parallel_over_poses(max_workers=max_workers, chunk_size=chunk_size)
+            yield from self._run_parallel(max_workers=max_workers, chunk_size=chunk_size, extended=extended)
 
-    def _run_single_thread(self, diagnose: bool = False) -> Generator[ResultTuple | DiagnosticResultTuple]:
-        for _, paths in self.file_paths.iterrows():
-            yield from self._run_multiple_poses(paths, diagnose=diagnose)
-
-    def _run_parallel_over_files(
-        self, timeout: int | None = None, max_workers: int | None = None
-    ) -> Generator[ResultTuple]:
+    def _run_parallel(self, max_workers: int | None, chunk_size: int | None, extended: bool) -> Iterator[PoseResult]:
+        """Run in worker processes, over files or chunks of poses, and yield the results in submission order."""
         with ProcessPoolExecutor(max_workers=max_workers) as executor:
-            futures = [executor.submit(self._run_and_combine, paths) for _, paths in self.file_paths.iterrows()]
-            for future in as_completed(futures, timeout=None):
-                try:
-                    results = future.result(timeout=timeout)
-                except BrokenProcessPool as exception:
-                    # logger.critical("BrokenProcessPool: %s", exception)
-                    raise exception
-                except Exception as exception:
-                    # logger.critical("Error in process: %s", exception)
-                    raise exception
+            futures: list[Future[list[PoseResult]]] = []
+            for input_index, (_, paths) in enumerate(self.file_paths.iterrows()):
+                if chunk_size is None:
+                    futures.append(executor.submit(self._run_and_combine, paths, input_index, None, extended))
+                    continue
+                num_poses = get_num_mols(paths["mol_pred"])
+                top_n = self.config.get("top_n")
+                if top_n is not None:
+                    num_poses = min(num_poses, top_n)
+                for chunk in range(ceil(num_poses / chunk_size)):
+                    indices = range(chunk * chunk_size, min((chunk + 1) * chunk_size, num_poses))
+                    futures.append(executor.submit(self._run_and_combine, paths, input_index, indices, extended))
+            for future in futures:
+                yield from future.result()
 
-                yield from results
-
-    def _run_parallel_over_poses(
-        self, timeout: int | None = None, max_workers: int | None = None, chunk_size: int = 100
-    ) -> Generator[ResultTuple]:
-        with ProcessPoolExecutor(max_workers=max_workers) as executor:
-            futures = []
-            for _, paths in self.file_paths.iterrows():
-                num_mols_pred = get_num_mols(paths["mol_pred"])
-                for chunk in range(ceil(num_mols_pred / chunk_size)):
-                    indices = range(chunk * chunk_size, min((chunk + 1) * chunk_size, num_mols_pred))
-                    future = executor.submit(self._run_and_combine, paths=paths, indices=indices)
-                    futures.append(future)
-
-            for future in as_completed(futures, timeout=None):
-                try:
-                    results = future.result(timeout=timeout)
-                except BrokenProcessPool as exception:
-                    # logger.critical("BrokenProcessPool: %s", exception)
-                    raise exception
-                except Exception as exception:
-                    # logger.critical("Error in process: %s", exception)
-                    raise exception
-
-                yield from results
-
-    def _run_and_combine(self, paths: pd.Series, indices: Iterable[int] | None = None) -> list[ResultTuple]:
-        """Run and collect all tests for all poses in the prediction file."""
-        return cast(list[ResultTuple], list(self._run_multiple_poses(paths, indices=indices)))
+    def _run_and_combine(
+        self, paths: pd.Series, input_index: int, indices: Iterable[int] | None, extended: bool
+    ) -> list[PoseResult]:
+        """Run and collect all tests for the selected poses in the prediction file."""
+        return list(self._run_multiple_poses(paths, input_index, indices=indices, extended=extended))
 
     def _run_multiple_poses(
-        self, paths: pd.Series, indices: Iterable[int] | None = None, diagnose: bool = False
-    ) -> Generator[ResultTuple | DiagnosticResultTuple]:
+        self,
+        paths: pd.Series,
+        input_index: int,
+        indices: Iterable[int] | None = None,
+        extended: bool = False,
+    ) -> Iterator[PoseResult]:
         """Run all tests on indexed poses in the prediction file.
 
         Args:
             paths: Pandas series with keys "mol_pred", "mol_true", "mol_cond" containing paths to molecules.
+            input_index: Index of the input row, used to keep results in input order.
             indices: Indices of poses to process. If None, all poses are processed.
+            extended: Whether to compute atom-level diagnostics and keep the molecules.
 
         Yields:
-            Generator of result dictionaries.
+            One result per pose.
         """
-
+        loading = self.config.get("loading", {})
         mol_args = {}
-        if "mol_cond" in paths and paths["mol_cond"] is not None and pd.notna(paths["mol_cond"]):
-            mol_cond_load_params = self.config.get("loading", {}).get("mol_cond", {})
-            mol_args["mol_cond"] = safe_load_mol(path=paths["mol_cond"], **mol_cond_load_params)
-        if "mol_true" in paths and paths["mol_true"] is not None and pd.notna(paths["mol_true"]):
-            mol_true_load_params = self.config.get("loading", {}).get("mol_true", {})
-            mol_args["mol_true"] = safe_load_mol(path=paths["mol_true"], **mol_true_load_params)
+        for name in ("mol_cond", "mol_true"):
+            if name in paths and paths[name] is not None and not _is_na(paths[name]):
+                mol_args[name] = safe_load_mol(path=paths[name], **loading.get(name, {}))
 
-        mol_pred_load_params = self.config.get("loading", {}).get("mol_pred", {})
-        for i, mol_pred in enumerate(safe_supply_mols(paths["mol_pred"], indices=indices, **mol_pred_load_params)):
-            if self.config["top_n"] is not None and i >= self.config["top_n"]:
+        top_n = self.config["top_n"]
+        positions = list(indices) if indices is not None else None
+        supplier = safe_supply_mols(paths["mol_pred"], indices=positions, **loading.get("mol_pred", {}))
+        for i, mol_pred in enumerate(supplier):
+            position = positions[i] if positions is not None else i
+            if top_n is not None and position >= top_n:
                 break
             mol_args["mol_pred"] = mol_pred
 
-            key: ResultKey = (str(paths["mol_pred"]), self._get_name(mol_pred), i)
-            if diagnose:
-                results, diagnostics = self._run_one_pose_with_diagnostics(mol_args)
-                context = DiagnosticContext(
-                    diagnostics=tuple(diagnostics),
-                    mol_pred=mol_pred,
-                    mol_cond=mol_args.get("mol_cond"),
-                )
-                yield key, results, context
-            else:
-                results = self._run_one_pose(mol_args)
-                yield key, results
+            results, diagnostics = self._execute_one_pose(mol_args, diagnose=extended)
+            if extended:
+                diagnostics = annotate_diagnostics(diagnostics, self.config, results)
+            yield build_pose_result(
+                self.config,
+                input_index=input_index,
+                inputs=paths.to_dict(),
+                molecule=self._get_name(mol_pred),
+                position=position,
+                results=results,
+                diagnostics=diagnostics,
+                mol_pred=mol_pred if extended else None,
+                mol_cond=mol_args.get("mol_cond") if extended else None,
+            )
 
-    def _run_one_pose(self, molecules: dict[str, Any]) -> ResultList:
-        """Run all tests on a single pose."""
-        results, _ = self._execute_one_pose(molecules, diagnose=False)
-        return results
-
-    def _run_one_pose_with_diagnostics(self, molecules: dict[str, Any]) -> tuple[ResultList, list[Diagnostic]]:
-        """Run all tests on a single pose and retain supported failure diagnostics."""
-        return self._execute_one_pose(molecules, diagnose=True)
-
-    def _execute_one_pose(self, molecules: dict[str, Any], diagnose: bool) -> tuple[ResultList, list[Diagnostic]]:
+    def _execute_one_pose(self, molecules: dict[str, Any], diagnose: bool) -> tuple[list[RawResult], list[Diagnostic]]:
         """Run all tests on a single pose and optionally collect diagnostics."""
-        results = []
+        results: list[RawResult] = []
         diagnostics: list[Diagnostic] = []
-        for module, name, fname, func, args in zip(
-            self.config["modules"], self.module_name, self.fname, self.module_func, self.module_args
-        ):
-            # pick needed arguments for module
+        checks = self.config.get("checks") or {}
+        skip_blocked = self.config.get("skip_blocked_modules", False)
+        order = self.config.get("execution_order") or range(len(self.module_func))
+        for index in order:
+            module, module_id, fname = self.config["modules"][index], self.module_id[index], self.fname[index]
+            func, args = self.module_func[index], self.module_args[index]
+
+            # pick needed arguments for module, loading takes all inputs
             args_needed = {k: v for k, v in molecules.items() if k in args}
+            missing = [m for m in sorted(args) if not isinstance(molecules.get(m), Mol)]
 
-            # loading takes all inputs
-            if fname == "loading":
-                args_needed = {k: args_needed.get(k, None) for k in args_needed}
+            if fname != "loading" and missing:
+                # run module only when all needed input molecules are valid Mol objects
+                results.append((STATUS_MODULE, module_id, "missing_input:" + ",".join(missing)))
+                continue
 
-            # run module when all needed input molecules are valid Mol objects
-            if fname != "loading" and not all(args_needed.get(m, None) for m in args_needed):
-                module_output: dict[str, Any] = {"results": {}}
-            else:
-                module_output = func(**args_needed)
+            if skip_blocked and fname != "loading":
+                blocked = self._blocking_requirements(module_id, checks, results)
+                if blocked is not None:
+                    results.append((STATUS_MODULE, module_id, "requires:" + ",".join(blocked)))
+                    continue
 
-            # save to object
-            results.extend([(name, k, v) for k, v in module_output["results"].items()])
+            module_output: dict[str, Any] = func(**args_needed)
+
+            results.extend([(module_id, k, v) for k, v in module_output["results"].items()])
             if diagnose:
                 diagnostics.extend(diagnose_module(module, module_output, molecules))
 
         return results, diagnostics
 
+    def _blocking_requirements(
+        self, module_id: str, checks: dict[str, Any], results: list[RawResult]
+    ) -> list[str] | None:
+        """Checks blocking every check of a module, or None if at least one of its checks can be evaluated."""
+        module_checks = [check_id for check_id, check in checks.items() if check["module"] == module_id]
+        if not module_checks:
+            return None
+        evaluator = CheckEvaluator(self.config, results)
+        blocking: list[str] = []
+        for check_id in module_checks:
+            required = evaluator.blocking_requirements(check_id)
+            if not required:
+                return None
+            blocking.extend(r for r in required if r not in blocking)
+        return blocking
+
     def _initialize_modules(self) -> None:
-        self.module_name = []
+        self.module_id = []
         self.module_func = []
         self.module_args = []
         self.fname = []
@@ -328,7 +345,7 @@ class PoseBusters:
             parameters = module.get("parameters", {})
             module_args = set(inspect.signature(function).parameters).intersection({"mol_pred", "mol_true", "mol_cond"})
 
-            self.module_name.append(module["name"])
+            self.module_id.append(module.get("id", module["name"]))
             self.fname.append(module["function"])
             self.module_func.append(partial(function, **parameters))
             self.module_args.append(module_args)
@@ -340,33 +357,11 @@ class PoseBusters:
             return ""
         return str(mol.GetProp("_Name", autoConvert=False))
 
-    def _collect_in_table(self, results_gen: Generator, full_report: bool) -> pd.DataFrame:
-        """Collect generator results in a pandas dataframe."""
 
-        df = pd.concat([self._make_table({k: v}, self.config, full_report=full_report) for k, v in results_gen])
-        df.index.names = ["file", "molecule", "position"]
-        df.columns = [c.lower().replace(" ", "_") for c in df.columns]
-
-        return df
-
-    @staticmethod
-    def _make_table(results_dict: ResultDict, config: dict[str, Any], full_report: bool = False) -> pd.DataFrame:
-        """Generate a table from the output of the tests."""
-
-        d = {id: {(module, output): value for module, output, value in results} for id, results in results_dict.items()}
-        df = pd.DataFrame.from_dict(d, orient="index")
-
-        test_columns = [(c["name"], n) for c in config["modules"] for n in c.get("chosen_binary_test_output", [])]
-        names_lookup = {(c["name"], k): v for c in config["modules"] for k, v in c.get("rename_outputs", {}).items()}
-        suffix_lookup = {c["name"]: c["rename_suffix"] for c in config["modules"] if "rename_suffix" in c}
-
-        available_columns = df.columns.tolist()
-        missing_columns = [c for c in test_columns if c not in available_columns]
-        extra_columns = [c for c in available_columns if c not in test_columns]
-        columns = test_columns + extra_columns if full_report else test_columns
-
-        df[missing_columns] = pd.NA
-        df = df[columns]
-        df.columns = [names_lookup.get(c, c[-1] + suffix_lookup.get(c[0], "")) for c in df.columns]  # type: ignore[call-overload]
-
-        return df
+def _is_na(value: Any) -> bool:
+    if isinstance(value, Mol):
+        return False
+    try:
+        return bool(pd.isna(value))
+    except (TypeError, ValueError):
+        return False

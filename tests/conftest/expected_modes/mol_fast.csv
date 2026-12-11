@@ -1,0 +1,5 @@
+file,molecule,position,pose.passed,mol_pred_loaded.passed,sanitization.passed,valence.passed,kekulization.passed,inchi_convertible.passed,all_atoms_connected.passed,no_radicals.passed,no_radicals_before_sanitization.passed,bond_lengths.passed,bond_angles.passed,internal_steric_clash.passed,aromatic_ring_flatness.passed,nonaromatic_ring_nonflatness.passed,double_bond_flatness.passed
+tests/conftest/1IA1_TQ3/1IA1_TQ3_ligand.sdf,1IA1_TQ3_B_196,0,True,True,True,True,True,True,True,True,True,True,True,True,True,NA,NA
+tests/conftest/mol_1a30_clash_2.sdf,1a30_ligand,0,True,True,True,True,True,True,True,True,True,True,True,True,NA,NA,NA
+tests/conftest/mol_disconnected_atoms.sdf,,0,False,True,True,True,True,True,False,True,True,True,True,False,NA,NA,NA
+tests/conftest/sanity_error/pred.sdf,/pred.pdb,0,False,True,False,False,True,NA,True,True,True,NA,NA,NA,NA,NA,NA

@@ -182,6 +182,28 @@ with in a receptor's binding pocket without any steric clash.
 In addition to these geometric considerations, molecules should always pass RDKit's chemical `sanitisation`_ checks, as well as be interconvertible with InChI strings.
 
 
+Check categories and severities
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Not every failure is equally serious. Each check belongs to a category and a failure has a severity level
+(``info``, ``warning``, ``error`` or ``critical``):
+
+- **loading**: the input files could be read.
+- **representation**: RDKit sanitization (valence and kekulization) and InChI conversion. A molecule whose only
+  problem is kekulization, fixed by adding a hydrogen or charge on an aromatic nitrogen, is a ``warning``
+  (a curation issue, not an invalid structure). InChI conversion is then ``not_evaluated``.
+- **composition**: all atoms connected (severity depends on the size of the largest fragment) and no radicals.
+- **reference_identity**: formula, bonds and stereochemistry against the reference molecule.
+- **internal_geometry**: bond lengths and angles, internal clashes, ring and double bond flatness. Graded by
+  the size of the worst deviation.
+- **energy**: internal energy ratio.
+- **environment**: distances to and volume overlap with the protein, cofactors and waters.
+- **accuracy**: RMSD and SuCOS to the reference, reported separately from the overall severity.
+
+Checks that can still run after a failure are run. A check whose prerequisite failed is ``not_evaluated``
+with the reason. See :ref:`configuration` for the full list of severities and how to change them.
+
+
 
 More details on tests and docking method comparison
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

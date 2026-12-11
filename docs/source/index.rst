@@ -114,15 +114,7 @@ PoseBusters can be installed from PyPI.
 
 Use the ``bust`` command to check molecules, docked ligands or generated molecules conditioned on a protein.
 
-.. command-output:: bust redocked_ligand.sdf -l crystal_ligand.sdf -p protein.pdb --outfmt short
-  :cwd: inputs
-  :ellipsis: 12
-
-.. command-output:: bust redocked_ligand.sdf -l crystal_ligand.sdf -p protein.pdb --outfmt long
-  :cwd: inputs
-  :ellipsis: 12
-
-.. command-output:: bust redocked_ligand.sdf -l crystal_ligand.sdf -p protein.pdb --outfmt csv
+.. command-output:: bust redocked_ligand.sdf -l crystal_ligand.sdf -p protein.pdb --terminal short
   :cwd: inputs
   :ellipsis: 12
 
@@ -200,6 +192,8 @@ Contents
 
    Home <self>
    Checks <checks>
+   Configuration and severities <configuration>
+   Output reference <output>
    Command line tool <cli>
    User API <api>
    User API examples <api_notebook>

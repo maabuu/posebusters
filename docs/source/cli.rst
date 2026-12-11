@@ -9,66 +9,102 @@ Command line interface
 PoseBusters provides the command ``bust`` for checking generated molecules
 and optionally taking a conditioning protein or ligands into account.
 
-Use ``bust`` to check a series of molecules within one ``.sdf`` file.
+The command has two independent channels:
 
-.. command-output:: bust generated_molecules.sdf --outfmt long
+- **Terminal** (``--terminal``, optional ``--log``): human-readable print.
+- **Result file** (``--output``, ``--outfmt``): machine-readable results. The file type is deduced from the extension.
+
+
+Checking molecules
+====================================
+
+Check a series of molecules within one ``.sdf`` file.
+
+.. command-output:: bust generated_molecules.sdf --terminal short
   :cwd: inputs
   :ellipsis: 21
 
 Check a docked ligand or generated molecule conditioned on a protein.
 
-.. command-output:: bust generated_ligands.sdf -p protein.pdb --outfmt long
+.. command-output:: bust generated_ligands.sdf -p protein.pdb --terminal short
   :cwd: inputs
   :ellipsis: 21
 
 Check a series of re-docked ligands against the crystal ligand and protein.
 
-.. command-output:: bust redocked_ligand.sdf -l crystal_ligand.sdf -p protein.pdb --outfmt long
+.. command-output:: bust redocked_ligand.sdf -l crystal_ligand.sdf -p protein.pdb --terminal short
   :cwd: inputs
   :ellipsis: 21
 
 Use the ``-t`` option to bulk check multiple sets of files.
 
-.. command-output:: bust -t molecule_table.csv --outfmt long
+.. command-output:: bust -t molecule_table.csv --terminal short
   :cwd: inputs
   :ellipsis: 21
 
 
-Output format options
+Terminal print and log
 ====================================
 
-The short format is the default output format.
+``--terminal`` controls what is printed (defaults come from the configuration, usually ``short``):
 
-.. command-output:: bust generated_molecules.sdf --outfmt short
-  :cwd: inputs
+``short``
+   Run header, one line per pose (PASS/FAIL, severity, counts), final summary.
+``verbose``
+   ``short``, plus categories and every check that did not pass.
+``diagnostic``
+   ``verbose``, plus atom-level details (bonds, clashes, residues).
+``none``
+   Nothing on stdout (useful on a cluster with ``--output`` / ``--log`` only).
 
-The long format lists each test result for each molecule/conformation.
-
-.. command-output:: bust generated_molecules.sdf --outfmt long
-  :cwd: inputs
-  :ellipsis: 21
-
-For copying and saving the output use the ``csv`` option.
-
-.. command-output:: bust generated_molecules.sdf --outfmt csv
-  :cwd: inputs
+``--log FILE`` always receives the run header, the warnings (PoseBusters and RDKit) and the summary, plus the
+terminal print at the selected level. Existing log and result files need ``--overwrite``.
 
 
-For the ``csv`` and ``long`` option, the ``--full-report`` option can
-be used to show extra information beyond the pass/fail status of each test.
-
-.. command-output:: bust generated_molecules.sdf --outfmt csv --full-report
-  :cwd: inputs
-  :ellipsis: 21
-
-
-
-Saving the output
+Result files
 ====================================
 
-The ``--out`` option can be used to save the output to a file::
+``--output FILE`` writes the results. The format is deduced from the extension (case-insensitive):
 
-  bust generated_molecules.sdf --outfmt csv --out results.csv
+- ``.csv``: one row per pose (standard content only, written as poses are checked).
+- ``.feather``: same rows with typed columns (needs ``pip install posebusters[feather]``).
+- ``.xlsx``: workbook with run, checks and poses sheets; extended adds check_results, diagnostics and raw
+  (needs ``pip install posebusters[xlsx]``).
+- ``.json``: one document with run metadata, check catalog, poses and summary.
+- ``.html``: interactive report.
+
+``--outfmt`` sets the content level (default ``auto`` from the configuration):
+
+- ``auto``: ``standard`` for tables, ``extended`` for json and html.
+- ``standard``: one record per pose (see :ref:`output`).
+- ``extended``: also atom-level diagnostics and raw module outputs. Only xlsx, json and html accept it.
+
+Unknown extensions and incompatible combinations are rejected before the run starts. Large HTML or JSON
+outputs trigger a warning; ``--split-size N`` writes at most N poses per file as ``results.part0001.xlsx``,
+``results.part0002.xlsx``, and so on.
+
+::
+
+  bust generated_molecules.sdf --output results.csv
+  bust generated_molecules.sdf --output report.html --outfmt extended --overwrite
+  bust -t molecule_table.csv --output results.xlsx --split-size 500 --overwrite
+
+
+Modes and custom configurations
+====================================
+
+By default, ``bust`` chooses the mode from the inputs: ``mol`` for molecules alone, ``dock`` with a protein,
+``regen`` with a reference ligand, and ``redock`` with both. Use ``--mode`` to choose a built-in mode, for example
+the faster version without the internal energy check::
+
+  bust generated_molecules.sdf --mode mol_fast
+
+Use ``--mode custom`` with ``--config`` (or ``--config`` alone) to run your own configuration file, see
+:ref:`configuration`::
+
+  bust generated_molecules.sdf --mode custom --config my_checks.yml
+
+A built-in ``--mode`` cannot be combined with ``--config``.
 
 
 Help
@@ -79,20 +115,3 @@ Running with the ``--help`` option prints information about the command line opt
 .. command-output:: bust --help
 
 .. command-output:: bust --version
-
-
-.. Configuration settings
-.. ====================================
-
-.. PoseBusters will look for configuration parameters in a yaml file ``posebusters.yml``
-.. in standard locations:
-
-.. 1. ``/etc/posebusters.cfg`` or ``c:\posebusters\posebusters.cfg`` (system-wide),
-.. 2. ``~/.config/posebusters.cfg`` (``$XDG_CONFIG_HOME``) and ``~/.posebusters.cfg`` (``$HOME``)
-..    for global (user-wide) settings, and
-.. 3. ``posebusters.cfg`` inside the working directory.
-.. 4. File location provided by the ``--config`` command line option.
-
-.. Settings from these files are merged in the listed order of preference:
-.. user-defined values have higher priority than system-wide defaults
-.. and project-wide settings will override all others, when defined.

@@ -1,0 +1,523 @@
+# PoseBusters default catalog of modules and checks (configuration schema version 2).
+#
+# Built-in modes (mol.yml, dock.yml, ...) select checks from this catalog. A custom configuration file
+# (mode "custom") uses the same schema and is merged on top of its `base` (this file by default).
+#
+# - modules: computations, each run once per pose. `function` is a key of `module_dict`, `params` are passed to it.
+#   `name` is the display name used in results, `rename_outputs` and `rename_suffix` name the extra columns of the
+#   full report.
+# - checks: one boolean output of a module, with its scoring:
+#     module, output        which module output decides pass (True) or fail (False)
+#     label                 column name in the pass/fail table (defaults to the output name)
+#     category              category used to aggregate severities
+#     summary               whether the check is a column of the default pass/fail table (default: true)
+#     requires              checks that must pass for this check to be meaningful, otherwise "not_evaluated"
+#     metric                module output holding the continuous value used for grading and reporting
+#     severity              level of a failure: a level, or a list of rules {when: {output: value}, level: ...},
+#                           the first matching rule wins and a rule without `when` always matches
+#     grading               bands on the metric: {direction: max|min, grade_passes: bool, bands: [...]}, a failure
+#                           gets the most severe of `severity` and the matched bands; with grade_passes, a pass can
+#                           also be given the level of a matched band
+#     not_applicable_when   module outputs for which the check is "not_applicable", e.g. nothing to check
+version: 2
+
+severity_levels: [info, warning, error, critical]
+
+aggregation:
+  category: worst # a category gets the worst severity of its checks
+  overall: worst # the pose gets the worst severity of its categories
+  exclude_from_overall: [accuracy] # reported separately in accuracy_grade
+  not_evaluated: ignore # severity given to "not_evaluated" checks: ignore, info, warning, error or critical
+
+# skip a module when all its checks are "not_evaluated" because of `requires` (faster, but its pass/fail
+# columns are then empty)
+skip_blocked_modules: false
+
+# default output of the `bust` command (overridden by --terminal and --outfmt); not part of the config hash
+output:
+  terminal: short # terminal print: short, verbose, diagnostic or none
+  outfmt: auto # result file content: auto, standard or extended
+
+modules:
+  loading:
+    name: "Loading"
+    function: loading
+  rdkit_sanity:
+    name: "Chemistry"
+    function: rdkit_sanity
+  inchi:
+    name: "Chemistry"
+    function: inchi_convertible
+  connectivity:
+    name: "Chemistry"
+    function: atoms_connected
+  radicals:
+    name: "Chemistry"
+    function: check_radicals
+    params:
+      sanitize_fallback: no_kekulize
+  identity:
+    name: "Chemistry"
+    function: identity
+    params:
+      inchi_options: "w" # options passed to InChI generation
+    rename_outputs:
+      stereo: "Stereochemistry preserved"
+  geometry:
+    name: "Geometry"
+    function: distance_geometry
+    params:
+      bound_matrix_params:
+        set15bounds: True # topology based bounds also for 1,5- not just until 1,4-
+        scaleVDW: True # scale down lower bounds for atoms less than 5 bonds apart
+        doTriangleSmoothing: True
+        useMacrocycle14config: False
+      threshold_bad_bond_length: 0.25 # widens DG bound by this factor
+      threshold_bad_angle: 0.25 # widens DG bound by this factor
+      threshold_clash: 0.3 # widens DG bound by this factor
+      ignore_hydrogens: True # ignore hydrogens
+      sanitize: True # sanitize molecule before running DG module (recommended)
+      sanitize_fallback: no_kekulize # keep the bonds as given if the molecule cannot be kekulized
+  aromatic_flatness:
+    name: "Ring flatness"
+    function: flatness
+    params:
+      flat_systems: # list atoms which together should lie on plane as SMARTS matches
+        aromatic_5_membered_rings_sp2: "[ar5^2]1[ar5^2][ar5^2][ar5^2][ar5^2]1"
+        aromatic_6_membered_rings_sp2: "[ar6^2]1[ar6^2][ar6^2][ar6^2][ar6^2][ar6^2]1"
+      threshold_flatness: 0.25 # max distance in A to closest shared plane
+      sanitize_fallback: no_kekulize
+    rename_outputs:
+      num_systems_checked: number_aromatic_rings_checked
+      num_systems_passed: number_aromatic_rings_pass
+      max_distance: aromatic_ring_maximum_distance_from_plane
+  nonaromatic_nonflatness:
+    name: "Ring non-flatness"
+    function: flatness
+    params:
+      check_nonflat: True
+      flat_systems: # list atoms which together should definitely not lie on plane as SMARTS matches
+        non-aromatic_6_membered_rings: "[C,O,S,N;R1]~1[C,O,S,N;R1][C,O,S,N;R1][C,O,S,N;R1][C,O,S,N;R1][C,O,S,N;R1]1"
+        non-aromatic_6_membered_rings_db03_0: "[C;R1]~1[C;R1][C,O,S,N;R1]~[C,O,S,N;R1][C;R1][C;R1]1"
+        non-aromatic_6_membered_rings_db03_1: "[C;R1]~1[C;R1][C;R1]~[C;R1][C,O,S,N;R1][C;R1]1"
+        non-aromatic_6_membered_rings_db02_0: "[C;R1]~1[C;R1][C;R1][C,O,S,N;R1]~[C,O,S,N;R1][C;R1]1"
+        non-aromatic_6_membered_rings_db02_1: "[C;R1]~1[C;R1][C,O,S,N;R1][C;R1]~[C;R1][C;R1]1"
+      threshold_flatness: 0.05 # minimally required distance in A of at least one atom from the closest shared plane
+      sanitize_fallback: no_kekulize
+    rename_outputs:
+      num_systems_checked: number_non-aromatic_rings_checked
+      num_systems_passed: number_non-aromatic_rings_pass
+      max_distance: non-aromatic_ring_maximum_distance_from_plane
+  double_bond_flatness:
+    name: "Double bond flatness"
+    function: flatness
+    params:
+      flat_systems: # list atoms which together should lie on plane as SMARTS matches
+        trigonal_planar_double_bonds: "[C;X3;^2](*)(*)=[C;X3;^2](*)(*)"
+      threshold_flatness: 0.25 # max distance in A to closest shared plane
+      sanitize_fallback: no_kekulize
+    rename_outputs:
+      num_systems_checked: number_double_bonds_checked
+      num_systems_passed: number_double_bonds_pass
+      max_distance: double_bond_maximum_distance_from_plane
+  energy:
+    name: "Energy ratio"
+    function: energy_ratio
+    params:
+      threshold_energy_ratio: 100.0
+      ensemble_number_conformations: 50
+      sanitize_fallback: repair # energy of the repaired molecule if it cannot be kekulized as given
+  distance_protein:
+    name: "Distance to protein"
+    function: intermolecular_distance
+    params:
+      radius_type: vdw
+      radius_scale: 1.0
+      clash_cutoff: 0.75
+      ignore_types: [hydrogens, organic_cofactors, inorganic_cofactors, waters]
+      max_distance: 5.0
+    rename_suffix: "_protein"
+  distance_organic_cofactors:
+    name: "Distance to organic cofactors"
+    function: intermolecular_distance
+    params:
+      radius_type: vdw
+      radius_scale: 1.0
+      clash_cutoff: 0.75
+      ignore_types: [hydrogens, protein, inorganic_cofactors, waters]
+      max_distance: 5.0
+    rename_suffix: "_organic_cofactors"
+  distance_inorganic_cofactors:
+    name: "Distance to inorganic cofactors"
+    function: intermolecular_distance
+    params:
+      radius_type: covalent
+      radius_scale: 1.0
+      clash_cutoff: 0.75
+      ignore_types: [hydrogens, protein, organic_cofactors, waters]
+      max_distance: 5.0
+    rename_suffix: "_inorganic_cofactors"
+  distance_waters:
+    name: "Distance to waters"
+    function: intermolecular_distance
+    params:
+      radius_type: vdw
+      radius_scale: 1.0
+      clash_cutoff: 0.75
+      ignore_types: [hydrogens, protein, organic_cofactors, inorganic_cofactors]
+      max_distance: 5.0
+    rename_suffix: "_waters"
+  volume_protein:
+    name: "Volume overlap with protein"
+    function: volume_overlap
+    params:
+      clash_cutoff: 0.075
+      vdw_scale: 0.8
+      ignore_types: [hydrogens, organic_cofactors, inorganic_cofactors, waters]
+    rename_outputs:
+      volume_overlap: "volume_overlap_protein"
+    rename_suffix: "_protein"
+  volume_organic_cofactors:
+    name: "Volume overlap with organic cofactors"
+    function: volume_overlap
+    params:
+      clash_cutoff: 0.075
+      vdw_scale: 0.8
+      ignore_types: [hydrogens, protein, inorganic_cofactors, waters]
+    rename_outputs:
+      volume_overlap: "volume_overlap_organic_cofactors"
+    rename_suffix: "_organic_cofactors"
+  volume_inorganic_cofactors:
+    name: "Volume overlap with inorganic cofactors"
+    function: volume_overlap
+    params:
+      clash_cutoff: 0.075
+      vdw_scale: 0.5
+      ignore_types: [hydrogens, protein, organic_cofactors, waters]
+    rename_outputs:
+      volume_overlap: "volume_overlap_inorganic_cofactors"
+    rename_suffix: "_inorganic_cofactors"
+  volume_waters:
+    name: "Volume overlap with waters"
+    function: volume_overlap
+    params:
+      clash_cutoff: 0.075
+      vdw_scale: 0.5
+      ignore_types: [hydrogens, protein, organic_cofactors, inorganic_cofactors]
+    rename_outputs:
+      volume_overlap: "volume_overlap_waters"
+    rename_suffix: "_waters"
+  rmsd:
+    name: "RMSD"
+    function: rmsd
+    params:
+      rmsd_threshold: 2.0
+  sucos:
+    name: "SuCOS"
+    function: sucos
+    params:
+      sucos_threshold: 0.4
+    rename_outputs:
+      sucos: "SuCOS"
+
+checks:
+  # loading
+  mol_pred_loaded:
+    module: loading
+    output: mol_pred_loaded
+    label: "MOL_PRED loaded"
+    category: loading
+    severity: critical
+  mol_true_loaded:
+    module: loading
+    output: mol_true_loaded
+    label: "MOL_TRUE loaded"
+    category: loading
+    severity: error
+  mol_cond_loaded:
+    module: loading
+    output: mol_cond_loaded
+    label: "MOL_COND loaded"
+    category: loading
+    severity: error
+
+  # representation: can the molecule be read as a valid RDKit/InChI structure
+  sanitization:
+    module: rdkit_sanity
+    output: passes_rdkit_sanity_checks
+    label: "Sanitization"
+    category: representation
+    severity:
+      - { when: { passes_valence_checks: false }, level: error }
+      - { when: { kekulization_repairable: true }, level: warning }
+      - { level: error }
+  valence:
+    module: rdkit_sanity
+    output: passes_valence_checks
+    label: "Valence"
+    category: representation
+    summary: false
+    severity: error
+  kekulization:
+    module: rdkit_sanity
+    output: passes_kekulization
+    label: "Kekulization"
+    category: representation
+    summary: false
+    severity:
+      - { when: { kekulization_repairable: true }, level: warning }
+      - { level: error }
+  inchi_convertible:
+    module: inchi
+    output: inchi_convertible
+    label: "InChI convertible"
+    category: representation
+    requires: [valence, kekulization]
+    severity: warning
+
+  # composition
+  all_atoms_connected:
+    module: connectivity
+    output: all_atoms_connected
+    label: "All atoms connected"
+    category: composition
+    metric: largest_fragment_fraction
+    severity: warning # e.g. a counter-ion next to the main molecule
+    grading:
+      direction: min
+      bands: [{ below: 0.75, level: error }]
+  no_radicals:
+    module: radicals
+    output: no_radicals
+    label: "No radicals"
+    category: composition
+    severity: error
+  no_radicals_before_sanitization:
+    module: radicals
+    output: no_radicals_before_sanitization
+    label: "No radicals before sanitization"
+    category: composition
+    summary: false
+    severity: info # radicals that disappear once implicit hydrogens are added: hydrogens missing in the file
+
+  # reference identity (redock, regen)
+  identity_formula:
+    module: identity
+    output: formula
+    label: "Molecular formula"
+    category: reference_identity
+    severity: critical
+  identity_bonds:
+    module: identity
+    output: connections
+    label: "Molecular bonds"
+    category: reference_identity
+    severity: critical
+  identity_stereo_dbond:
+    module: identity
+    output: stereo_dbond
+    label: "Double bond stereochemistry"
+    category: reference_identity
+    requires: [identity_formula, identity_bonds]
+    severity: error
+  identity_stereo_tetrahedral:
+    module: identity
+    output: stereo_tetrahedral
+    label: "Tetrahedral chirality"
+    category: reference_identity
+    requires: [identity_formula, identity_bonds]
+    severity: error
+
+  # internal geometry
+  bond_lengths:
+    module: geometry
+    output: bond_lengths_within_bounds
+    label: "Bond lengths"
+    category: internal_geometry
+    metric: max_bond_relative_error
+    severity: warning
+    grading:
+      direction: max
+      bands: [{ above: 0.5, level: error }]
+  bond_angles:
+    module: geometry
+    output: bond_angles_within_bounds
+    label: "Bond angles"
+    category: internal_geometry
+    metric: max_angle_relative_error
+    severity: warning
+    grading:
+      direction: max
+      bands: [{ above: 0.5, level: error }]
+  internal_steric_clash:
+    module: geometry
+    output: no_internal_clash
+    label: "Internal steric clash"
+    category: internal_geometry
+    metric: max_clash_relative_overlap
+    severity: warning
+    grading:
+      direction: max
+      bands: [{ above: 0.5, level: error }]
+  aromatic_ring_flatness:
+    module: aromatic_flatness
+    output: flatness_passes
+    label: "Aromatic ring flatness"
+    category: internal_geometry
+    metric: max_distance
+    severity: warning
+    grading:
+      direction: max
+      bands: [{ above: 0.5, level: error }]
+    not_applicable_when: { num_systems_checked: 0 }
+  nonaromatic_ring_nonflatness:
+    module: nonaromatic_nonflatness
+    output: flatness_passes
+    label: "Non-aromatic ring non-flatness"
+    category: internal_geometry
+    metric: max_distance
+    severity: warning # near-planar saturated rings can be legitimate
+    not_applicable_when: { num_systems_checked: 0 }
+  double_bond_flatness:
+    module: double_bond_flatness
+    output: flatness_passes
+    label: "Double bond flatness"
+    category: internal_geometry
+    metric: max_distance
+    severity: warning
+    grading:
+      direction: max
+      bands: [{ above: 0.5, level: error }]
+    not_applicable_when: { num_systems_checked: 0 }
+
+  # energy
+  internal_energy:
+    module: energy
+    output: energy_ratio_passes
+    label: "Internal energy"
+    category: energy
+    metric: energy_ratio
+    severity: error
+    grading:
+      direction: max
+      grade_passes: true
+      bands: [{ above: 7.0, level: warning }]
+
+  # environment (dock, redock, gen)
+  protein_ligand_max_distance:
+    module: distance_protein
+    output: not_too_far_away
+    label: "Protein-ligand maximum distance"
+    category: environment
+    metric: smallest_distance
+    severity: error
+  min_distance_protein:
+    module: distance_protein
+    output: no_clashes
+    label: "Minimum distance to protein"
+    category: environment
+    metric: most_extreme_relative_distance
+    severity: warning
+    grading:
+      direction: min
+      bands: [{ below: 0.6, level: error }]
+  min_distance_organic_cofactors:
+    module: distance_organic_cofactors
+    output: no_clashes
+    label: "Minimum distance to organic cofactors"
+    category: environment
+    metric: most_extreme_relative_distance
+    severity: warning
+    grading:
+      direction: min
+      bands: [{ below: 0.6, level: error }]
+  min_distance_inorganic_cofactors:
+    module: distance_inorganic_cofactors
+    output: no_clashes
+    label: "Minimum distance to inorganic cofactors"
+    category: environment
+    metric: most_extreme_relative_distance
+    severity: warning # metal coordination is legitimately short
+  min_distance_waters:
+    module: distance_waters
+    output: no_clashes
+    label: "Minimum distance to waters"
+    category: environment
+    metric: most_extreme_relative_distance
+    severity: warning # waters are often displaceable
+  volume_overlap_protein:
+    module: volume_protein
+    output: no_volume_clash
+    label: "Volume overlap with protein"
+    category: environment
+    metric: volume_overlap
+    severity: warning
+    grading:
+      direction: max
+      bands: [{ above: 0.15, level: error }]
+  volume_overlap_organic_cofactors:
+    module: volume_organic_cofactors
+    output: no_volume_clash
+    label: "Volume overlap with organic cofactors"
+    category: environment
+    metric: volume_overlap
+    severity: warning
+    grading:
+      direction: max
+      bands: [{ above: 0.15, level: error }]
+  volume_overlap_inorganic_cofactors:
+    module: volume_inorganic_cofactors
+    output: no_volume_clash
+    label: "Volume overlap with inorganic cofactors"
+    category: environment
+    metric: volume_overlap
+    severity: warning
+  volume_overlap_waters:
+    module: volume_waters
+    output: no_volume_clash
+    label: "Volume overlap with waters"
+    category: environment
+    metric: volume_overlap
+    severity: warning
+
+  # accuracy against the reference (redock, regen, gen), excluded from the overall severity
+  rmsd:
+    module: rmsd
+    output: rmsd_within_threshold
+    label: "RMSD ≤ 2Å"
+    category: accuracy
+    metric: rmsd
+    severity: warning
+    grading:
+      direction: max
+      grade_passes: true
+      bands: [{ above: 1.0, level: info }, { above: 3.0, level: error }]
+  sucos:
+    module: sucos
+    output: sucos_within_threshold
+    category: accuracy
+    metric: sucos
+    severity: warning
+    grading:
+      direction: min
+      bands: [{ below: 0.2, level: error }]
+
+loading:
+  mol_pred:
+    cleanup: False
+    sanitize: False
+    add_hs: False
+    assign_stereo: False
+    load_all: True
+  mol_true:
+    cleanup: False
+    sanitize: False
+    add_hs: False
+    assign_stereo: False
+    load_all: True # important to set if there are multiple ligands that could be correct
+  mol_cond:
+    cleanup: False
+    sanitize: False
+    add_hs: False
+    assign_stereo: False
+    proximityBonding: False

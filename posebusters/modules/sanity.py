@@ -12,6 +12,7 @@ from rdkit.Chem.rdchem import Mol
 from rdkit.Chem.rdmolops import DetectChemistryProblems, GetMolFrags, SanitizeFlags, SanitizeMol
 
 from ..tools.inchi import get_inchi
+from ..tools.molecules import repair_kekulization, sanitize_with_fallback
 
 
 def check_chemistry_using_rdkit(mol_pred: Mol) -> dict[str, dict[str, bool] | dict[str, bool | str] | pd.DataFrame]:
@@ -29,10 +30,12 @@ def check_chemistry_using_rdkit(mol_pred: Mol) -> dict[str, dict[str, bool] | di
 
     details = pd.DataFrame(dict(messages=messages, atom_indices=atom_indices, types=types))
 
+    passes_kekulization = "AtomKekulizeException" not in types and "KekulizeException" not in types
     results = {
         "passes_valence_checks": "AtomValenceException" not in types,
-        "passes_kekulization": "AtomKekulizeException" not in types,
+        "passes_kekulization": passes_kekulization,
         "passes_rdkit_sanity_checks": len(errors) == 0,
+        "kekulization_repairable": passes_kekulization or repair_kekulization(mol_pred) is not None,
     }
     return {"results": results, "details": details}
 
@@ -58,13 +61,20 @@ def check_chemistry_using_inchi(mol_pred: Mol) -> dict[str, dict[str, str | bool
     return {"results": {"inchi_convertible": passes}, "details": dict(errors=errors, inchi=inchi)}
 
 
-def check_all_atoms_connected(mol_pred: Mol) -> dict[str, dict[str, bool] | dict[str, int]]:
+def check_all_atoms_connected(mol_pred: Mol) -> dict[str, dict[str, Any]]:
     """Check if all atoms in a molecule are connected."""
     assert isinstance(mol_pred, Mol)
     mol = deepcopy(mol_pred)
 
-    num_frags = len(GetMolFrags(mol, asMols=False, sanitizeFrags=False))
-    results = {"all_atoms_connected": num_frags <= 1}
+    frags = GetMolFrags(mol, asMols=False, sanitizeFrags=False)
+    num_frags = len(frags)
+    heavy = [sum(mol.GetAtomWithIdx(i).GetAtomicNum() != 1 for i in frag) for frag in frags]
+    largest_fraction = max(heavy) / sum(heavy) if sum(heavy) > 0 else 1.0
+    results = {
+        "all_atoms_connected": num_frags <= 1,
+        "number_fragments": num_frags,
+        "largest_fragment_fraction": largest_fraction,
+    }
     details = {"number_fragments": num_frags}
 
     return {"results": results, "details": details}
@@ -85,12 +95,23 @@ def check_chemistry(mol_pred: Mol) -> dict[str, Any]:
     }
 
 
-def check_radicals(mol_pred: Mol) -> dict[str, Any]:
-    """Check that a molecule has no radicals."""
+def check_radicals(mol_pred: Mol, sanitize_fallback: str = "none") -> dict[str, Any]:
+    """Check that a molecule has no radicals.
 
+    Args:
+        mol_pred: Molecule to check. It is not modified.
+        sanitize_fallback: Sanitization to use if full sanitization fails, see `sanitize_with_fallback`.
+            With ``"none"``, the radicals are counted after a partial sanitization. Defaults to "none".
+
+    Returns:
+        PoseBusters results dictionary.
+    """
     radicals_before_sanitization = any(a.GetNumRadicalElectrons() for a in mol_pred.GetAtoms())
-    SanitizeMol(mol_pred, catchErrors=True)
-    radicals_after_sanitization = any(a.GetNumRadicalElectrons() for a in mol_pred.GetAtoms())
+    mol, _ = sanitize_with_fallback(mol_pred, sanitize_fallback)
+    if mol is None:
+        mol = deepcopy(mol_pred)
+        SanitizeMol(mol, catchErrors=True)
+    radicals_after_sanitization = any(a.GetNumRadicalElectrons() for a in mol.GetAtoms())
 
     return {
         "results": {

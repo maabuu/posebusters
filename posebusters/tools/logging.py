@@ -23,6 +23,8 @@ class CaptureLogger(logging.Handler):
         super().__init__(level=logging.NOTSET if level is None else level)
         self.logs: dict[str, str] = {}
         self.devnull = open(os.devnull, "w")
+        # Keep the previous stream so pytest's captured stderr is not left dangling after the test.
+        self._previous = rdkit.log_handler.stream
         rdkit.log_handler.setStream(self.devnull)
         rdkit.logger.addHandler(self)
 
@@ -43,7 +45,13 @@ class CaptureLogger(logging.Handler):
 
     def release(self) -> None:
         """Release logger."""
-        rdkit.log_handler.setStream(sys.stderr)
+        previous = self._previous
+        if previous is None or getattr(previous, "closed", False):
+            previous = sys.__stderr__
+        try:
+            rdkit.log_handler.setStream(previous)
+        except ValueError:
+            rdkit.log_handler.stream = sys.__stderr__
         rdkit.logger.removeHandler(self)
         self.devnull.close()
 

@@ -10,7 +10,8 @@ import numpy as np
 from numpy import ndarray as Array
 from rdkit.Chem.rdchem import Mol
 from rdkit.Chem.rdmolfiles import MolFromSmarts
-from rdkit.Chem.rdmolops import SanitizeMol
+
+from ..tools.molecules import sanitize_with_fallback
 
 flat_rings = {
     "aromatic_5_membered_rings_sp2": "[ar5^2]1[ar5^2][ar5^2][ar5^2][ar5^2]1",
@@ -33,6 +34,7 @@ _empty_results = {
         "num_systems_passed": np.nan,
         "max_distance": np.nan,
         "flatness_passes": np.nan,
+        "sanitization_fallback": "",
     }
 }
 
@@ -42,6 +44,7 @@ def check_flatness(
     threshold_flatness: float = 0.1,
     flat_systems: dict[str, str] = flat,
     check_nonflat: bool = False,
+    sanitize_fallback: str = "none",
 ) -> dict[str, Any]:
     """Check whether substructures of molecule are flat.
 
@@ -52,17 +55,19 @@ def check_flatness(
              5 and 6 membered aromatic rings and carbon sigma bonds.
         check_nonflat: Whether to check the ring non-flatness instead of flatness.
             Turns (flatness <= threshold_flatness) to (flatness >= threshold_flatness).
+        sanitize_fallback: What to do if sanitization fails: ``"none"`` (return empty results), ``"no_kekulize"``
+            (sanitize without kekulization, keeping the bonds as given) or ``"repair"`` (use the repaired molecule).
+            Defaults to "none".
 
     Returns:
         PoseBusters results dictionary.
     """
-    mol = deepcopy(mol_pred)
     # if mol cannot be sanitized, then rdkit may not find substructures
-    try:
-        assert mol_pred.GetNumConformers() > 0, "Molecule does not have a conformer."
-        SanitizeMol(mol)
-    except Exception:
-        return _empty_results
+    if mol_pred.GetNumConformers() == 0:
+        return deepcopy(_empty_results)
+    mol, fallback_used = sanitize_with_fallback(mol_pred, sanitize_fallback)
+    if mol is None:
+        return deepcopy(_empty_results)
 
     planar_groups = []
     types = []
@@ -93,6 +98,7 @@ def check_flatness(
         "num_systems_passed": sum(flatness_passes),
         "max_distance": extreme_distance,
         "flatness_passes": all(flatness_passes) if len(flatness_passes) > 0 else True,
+        "sanitization_fallback": fallback_used,
     }
 
     return {"results": results, "details": details}
