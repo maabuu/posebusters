@@ -266,13 +266,7 @@ def _angle_check(df: pd.DataFrame) -> pd.DataFrame:
 def _clash_check(df: pd.DataFrame) -> pd.DataFrame:
     # clash is only when lower bound is violated
     df = df[(~df["is_bond"]) & (~df["is_angle"])].copy()
-
-    def _lb_pe(value: float, lower_bound: float) -> float:
-        if value >= lower_bound:
-            return 0.0
-        return pe(value, lower_bound)
-
-    df[col_bpe] = df.apply(lambda x: _lb_pe(*x[["distance", col_lb]]), axis=1)
+    df[col_bpe] = pe(df["distance"], df[col_lb]).mask(df["distance"] >= df[col_lb], 0.0)
     return df
 
 

@@ -124,13 +124,14 @@ def delete_atoms(mol: Mol, indices: list[int]) -> Mol:
     Returns:
         Molecule without atoms.
     """
-    # delete in reverse order to avoid reindexing issues
-    indices = sorted(indices, reverse=True)
     if len(indices) == 0:
         return mol
     mol = RWMol(mol)
+    # a batch edit avoids reindexing the remaining atoms after each deletion
+    mol.BeginBatchEdit()
     for index in indices:
         mol.RemoveAtom(index)
+    mol.CommitBatchEdit()
     return Mol(mol)
 
 
